@@ -19,8 +19,8 @@ import (
 // The presets never weaken verification. Go archives are checked against the
 // index sha256, Zig archives against the index sha256 and Zig's minisign key,
 // and modules against the checksum database (sum.golang.google.cn serves the
-// same signed tree as sum.golang.org). Node is the exception: SHASUMS256.txt
-// comes from the same mirror as the archive, so ZVK_NODE_MIRROR is trusted.
+// same signed tree as sum.golang.org). Node archives from ZVK_NODE_MIRROR are
+// checked against SHASUMS256.txt from nodejs.org.
 // ============================================================================
 
 var mirrorPresets = map[string]map[string]string{

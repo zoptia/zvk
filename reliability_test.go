@@ -1118,6 +1118,77 @@ func TestFetchAssetFallsBackPastBadMirrors(t *testing.T) {
 	}
 }
 
+// A Node mirror is not trusted: it may serve the index and archives, but the
+// checksums come from the dist (nodejs.org), so a mirror that tampers with an
+// archive and its own SHASUMS256.txt alike is caught and skipped.
+func TestNodeMirrorVerifiedAgainstDist(t *testing.T) {
+	osArch, err := nodeOSArch()
+	if err != nil {
+		t.Skip(err)
+	}
+	ext := ".tar.gz"
+	if isWindows() {
+		ext = ".zip"
+	}
+	file := "node-v1.2.3-" + osArch + ext
+	good, evil := []byte("the real archive"), []byte("evil")
+	index := `[{"version":"v1.2.3","lts":"Test"}]`
+	var distIndexHits int
+	dist := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			distIndexHits++
+			w.Write([]byte(index))
+		case "/v1.2.3/SHASUMS256.txt":
+			fmt.Fprintf(w, "%s  %s\n", sha256Hex(good), file)
+		case "/v1.2.3/" + file:
+			w.Write(good)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer dist.Close()
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			w.Write([]byte(index))
+		case "/v1.2.3/SHASUMS256.txt":
+			fmt.Fprintf(w, "%s  %s\n", sha256Hex(evil), file)
+		case "/v1.2.3/" + file:
+			w.Write(evil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+	t.Setenv("ZVK_NODE_DIST", dist.URL)
+	t.Setenv("ZVK_NODE_MIRROR", mirror.URL+"/")
+
+	asset, err := resolveNodeAsset("", "lts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asset.sha256 != sha256Hex(good) {
+		t.Fatal("checksum taken from the mirror")
+	}
+	if distIndexHits != 0 {
+		t.Fatal("index fetched from the dist although a mirror is set")
+	}
+	if len(asset.mirrors) != 1 || asset.mirrors[0] != mirror.URL+"/v1.2.3/"+file {
+		t.Fatalf("mirrors = %q", asset.mirrors)
+	}
+	got, err := fetchAsset(asset, "[t]", io.Discard)
+	if err != nil || !bytes.Equal(got, good) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+
+	// The dist unreachable: fail with a hint, never fall back to mirror checksums.
+	t.Setenv("ZVK_NODE_DIST", mirror.URL+"/missing")
+	if _, err := resolveNodeAsset("", "lts"); err == nil || !strings.Contains(err.Error(), "ZVK_NODE_DIST") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestMirrorPresetKeepsUserSettings(t *testing.T) {
 	envFile := filepath.Join(t.TempDir(), "env")
 	os.WriteFile(envFile, []byte("GOPROXY=https://corp.example\n"), 0o644)

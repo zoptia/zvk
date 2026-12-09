@@ -33,7 +33,8 @@ const nodeUsage = `Usage:
 
 // nodeTC is the Node.js driver. A single active pointer holds the chosen
 // version; `install lts` / `install current` select which line's newest to
-// fetch. Tarballs are verified against the per-release SHASUMS256.txt. On
+// fetch. Tarballs are verified against the per-release SHASUMS256.txt, which
+// always comes from nodeDist, even when ZVK_NODE_MIRROR serves the archives. On
 // Windows node.exe lives at the archive root, not under bin/.
 var nodeTC = &toolchain{
 	name:           "node",
@@ -86,15 +87,39 @@ var nodeTC = &toolchain{
 	listRemote: nodeListRemote,
 }
 
-// nodeDist is the base URL of the Node.js distribution tree (index.json,
-// <version>/SHASUMS256.txt, <version>/<archive>). ZVK_NODE_MIRROR replaces it
-// with a mirror of the same layout, e.g. https://cdn.npmmirror.com/binaries/node.
-// The mirror is trusted: it serves the checksums as well as the archives.
+// nodeDist is the trusted Node.js distribution tree (index.json,
+// <version>/SHASUMS256.txt, <version>/<archive>): nodejs.org, or ZVK_NODE_DIST
+// for a network that cannot reach it (an internal copy the user vouches for).
+// The checksums always come from here.
 func nodeDist() string {
-	if v := strings.TrimRight(strings.TrimSpace(os.Getenv("ZVK_NODE_MIRROR")), "/"); v != "" {
+	if v := envURL("ZVK_NODE_DIST"); v != "" {
 		return v
 	}
 	return nodeDefaultDist
+}
+
+// nodeMirror is ZVK_NODE_MIRROR, a copy of the dist tree (e.g.
+// https://cdn.npmmirror.com/binaries/node) that serves the index and the
+// archives but is not trusted: an archive must match nodeDist's
+// SHASUMS256.txt, and a mismatch falls back to nodeDist (fetchAsset). The
+// index only picks which release to install; the checksums name the version.
+func nodeMirror() string {
+	if m := envURL("ZVK_NODE_MIRROR"); m != "" && m != nodeDist() {
+		return m
+	}
+	return ""
+}
+
+// nodeIndexURL prefers the mirror for the (large) release index.
+func nodeIndexURL() string {
+	if m := nodeMirror(); m != "" {
+		return m + "/index.json"
+	}
+	return nodeDist() + "/index.json"
+}
+
+func envURL(key string) string {
+	return strings.TrimRight(strings.TrimSpace(os.Getenv(key)), "/")
 }
 
 // nodeExeRel is the node executable path relative to a version dir: under bin/
@@ -164,7 +189,7 @@ func resolveNodeAsset(_, requested string) (toolAsset, error) {
 	if err != nil {
 		return toolAsset{}, err
 	}
-	data, err := downloadToMemory(nodeDist() + "/index.json")
+	data, err := downloadToMemory(nodeIndexURL())
 	if err != nil {
 		return toolAsset{}, err
 	}
@@ -187,18 +212,25 @@ func resolveNodeAsset(_, requested string) (toolAsset, error) {
 
 	shaText, err := downloadToMemory(base + "SHASUMS256.txt")
 	if err != nil {
+		if nodeMirror() != "" {
+			return toolAsset{}, fmt.Errorf("node: checksums from %s: %w (ZVK_NODE_MIRROR is verified against them; to trust the mirror instead, set ZVK_NODE_DIST to it)", nodeDist(), err)
+		}
 		return toolAsset{}, err
 	}
 	sha, err := nodeShaFor(shaText, filename)
 	if err != nil {
 		return toolAsset{}, err
 	}
-	return toolAsset{
+	asset := toolAsset{
 		version:  version,
 		url:      base + filename,
 		sha256:   sha,
 		filename: filename,
-	}, nil
+	}
+	if m := nodeMirror(); m != "" {
+		asset.mirrors = []string{m + "/" + version + "/" + filename}
+	}
+	return asset, nil
 }
 
 // pickNodeVersion resolves the concrete version string from a selector: "lts"
@@ -242,7 +274,7 @@ func nodeShaFor(shaText []byte, filename string) (string, error) {
 
 func nodeListRemote(stdout io.Writer) error {
 	fmt.Fprintln(stdout, "Fetching remote release index...")
-	data, err := downloadToMemory(nodeDist() + "/index.json")
+	data, err := downloadToMemory(nodeIndexURL())
 	if err != nil {
 		return err
 	}

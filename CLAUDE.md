@@ -124,7 +124,8 @@ re-points every active channel, migrating old installs (see `channel.go`'s
   A driver can list `toolAsset.mirrors`: `fetchAsset` (`toolchain.go`) tries
   them before the canonical URL, holding each to the same sha256 + `verify`, so
   mirrors are never trusted. Zig uses the official community-mirror list
-  (`zigMirrorURLs`, `?source=zvk`, the `.minisig` from the same source).
+  (`zigMirrorURLs`, `?source=zvk`, the `.minisig` from the same source); Node
+  uses `ZVK_NODE_MIRROR`, with checksums always from `nodeDist()`.
 - `mirror.go` — `ZVK_MIRROR` regional presets, applied at startup in `main`.
 - `cmd_{ssh,self}.go` — ssh key management; combined status, self-install, and
   `self-update` (gets the release's installer via `go mod download` and runs it).
@@ -337,7 +338,8 @@ download+extract pipeline).
 | `ZVK_GO_SITE` | Site serving the Go version/index in go.dev's `/VERSION` + `/dl/?mode=json` layout (default `https://go.dev`); used by the installers and `zvk go` |
 | `ZVK_MIRROR` | Regional preset (`mirror.go`, and the installers): `cn` fills in unset `ZVK_GO_SITE`, `ZVK_NODE_MIRROR`, `ZVK_ZIG_MIRROR`, and `GOPROXY`/`GOSUMDB` unless `go env -w` set them |
 | `ZVK_ZIG_MIRROR` | Zig mirror bases tried before ziglang.org (`community` = random community mirrors, the default; `off` = none). Each candidate must pass sha256 + minisign (`fetchAsset`) |
-| `ZVK_NODE_MIRROR` | Node.js dist mirror (index, SHASUMS256.txt, archives); trusted, since it serves the checksums |
+| `ZVK_NODE_MIRROR` | Node.js dist mirror for index.json and archives; archives must match `SHASUMS256.txt` from `nodeDist()` (nodejs.org), else `fetchAsset` falls back to it. Never a checksum source |
+| `ZVK_NODE_DIST` | Replaces nodejs.org entirely (index, checksums, archives) where it is unreachable; trusted like nodejs.org |
 | `ZVK_GO_MIRROR` | Flat directory of Go release archives (e.g. `https://dl.google.com/go/`); archives are verified against the sha256 in `ZVK_GO_SITE`'s index |
 
 ## Release / version bumps

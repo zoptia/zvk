@@ -69,7 +69,7 @@ database. Add `export ZVK_MIRROR=cn` to your shell profile so later `zvk`
 commands (updates, `self-update`) keep using these sources.
 
 Each source can also be set on its own: `GOPROXY`, `ZVK_GO_SITE`,
-`ZVK_GO_MIRROR`, `ZVK_ZIG_MIRROR`, `ZVK_NODE_MIRROR` (see
+`ZVK_GO_MIRROR`, `ZVK_ZIG_MIRROR`, `ZVK_NODE_MIRROR`, `ZVK_NODE_DIST` (see
 [Environment variables](#environment-variables)).
 
 ## Update
@@ -240,9 +240,11 @@ but don't write anything into `~/.claude`).
 2. Skip if already installed.
 3. Otherwise fetch that release's `SHASUMS256.txt`, look up the sha256 for this
    platform's archive, download → verify sha256 → extract in pure Go
-   (`.tar.gz` on POSIX, `.zip` on Windows). `ZVK_NODE_MIRROR` points all of
-   this at a mirror with the same layout; since the mirror then serves the
-   checksums too, it has to be trusted.
+   (`.tar.gz` on POSIX, `.zip` on Windows). `ZVK_NODE_MIRROR` serves the
+   release index and archives from a mirror with the same layout, but
+   `SHASUMS256.txt` still comes from nodejs.org (a few KB): an archive that
+   does not match is skipped for nodejs.org's own. Where nodejs.org is
+   unreachable, `ZVK_NODE_DIST` replaces it entirely — and is then trusted.
 4. Maintain `node/channels/default` and the `bin/{node,npm,npx}` symlinks.
    Node has a single active pointer (the commands `node`/`npm`/`npx` can't be
    suffixed per channel the way `zig`/`zig-nightly` are), so `lts`/`current`
@@ -385,7 +387,8 @@ toolchains or changing shell configuration.
 | `ZVK_GO_SITE`        | Go version/index site (default `https://go.dev`) |
 | `ZVK_GO_MIRROR`      | Flat directory of Go archives (e.g. `https://dl.google.com/go/`); verified against the index sha256 |
 | `ZVK_ZIG_MIRROR`     | Comma-separated Zig mirror base URLs tried in order before ziglang.org; `community` = random community mirrors (the default), `off` = ziglang.org only. Archives are verified by sha256 and minisign |
-| `ZVK_NODE_MIRROR`    | Node.js distribution mirror (e.g. `https://cdn.npmmirror.com/binaries/node`); serves the checksums too, so it is trusted |
+| `ZVK_NODE_MIRROR`    | Node.js distribution mirror (e.g. `https://cdn.npmmirror.com/binaries/node`) for the release index and archives; archives are verified against nodejs.org's `SHASUMS256.txt` |
+| `ZVK_NODE_DIST`      | Replaces nodejs.org itself (index, checksums, archives), for networks that cannot reach it; trusted |
 
 ## Build from source
 
