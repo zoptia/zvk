@@ -168,14 +168,25 @@ func isTempRoot(root string) bool {
 	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(root) == filepath.Join(home, ".zvk") {
 		return false
 	}
-	tmp, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		tmp = os.TempDir()
-	}
-	r, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		r = root
-	}
-	rel, err := filepath.Rel(tmp, r)
+	rel, err := filepath.Rel(resolveExisting(os.TempDir()), resolveExisting(root))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolveExisting resolves symlinks in the longest existing prefix of p and
+// appends the rest, so a path that does not exist yet still compares equal to
+// its resolved parent (macOS: /var/folders/… is /private/var/folders/…).
+func resolveExisting(p string) string {
+	p = filepath.Clean(p)
+	var rest []string
+	for {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(append([]string{r}, rest...)...)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(append([]string{p}, rest...)...)
+		}
+		rest = append([]string{filepath.Base(p)}, rest...)
+		p = parent
+	}
 }

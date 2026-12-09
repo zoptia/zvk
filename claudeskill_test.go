@@ -19,7 +19,7 @@ func claudeTestEnv(t *testing.T) (home, root string) {
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TMPDIR", tmp)
+	setTempDir(t, tmp)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("ZVK_NO_DOCS", "")
@@ -193,7 +193,7 @@ func TestNoClaudeMdSkipsSkills(t *testing.T) {
 
 func TestTempRootNeverLinkedIntoClaude(t *testing.T) {
 	home, root := claudeTestEnv(t)
-	t.Setenv("TMPDIR", filepath.Dir(root)) // root is now a "mktemp -d" root
+	setTempDir(t, filepath.Dir(root)) // root is now a "mktemp -d" root
 	activateZig(t, root, "release", "0.17.1")
 	installClaudeSkills(root, io.Discard)
 	if fileExists(filepath.Join(home, ".claude", "CLAUDE.md")) || fileExists(filepath.Join(home, ".claude", "skills")) {
@@ -208,7 +208,7 @@ func TestDanglingZvkImportsRemoved(t *testing.T) {
 	home, root := claudeTestEnv(t)
 	other := t.TempDir() // a live zvk install elsewhere
 	putFile(t, filepath.Join(other, "CLAUDE.md"), "x\n")
-	goneTemp := filepath.Join(os.Getenv("TMPDIR"), "tmp.123", "CLAUDE.md") // a deleted smoke-test root
+	goneTemp := filepath.Join(os.TempDir(), "tmp.123", "CLAUDE.md") // a deleted smoke-test root
 	otherMachine := "/Users/someone/.zvk/CLAUDE.md"                        // synced ~/.claude from a Mac
 	global := filepath.Join(home, ".claude", "CLAUDE.md")
 	putFile(t, global, "# Mine\n\n# Added by zvk\n@"+goneTemp+
@@ -229,11 +229,20 @@ func TestDefaultRootNeverTemporary(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("TMPDIR", home) // some setups point TMPDIR at $HOME
+	setTempDir(t, home) // some setups point TMPDIR at $HOME
 	if isTempRoot(filepath.Join(home, ".zvk")) {
 		t.Fatal("default root treated as temporary")
 	}
 	if !isTempRoot(filepath.Join(home, "scratch", "zvk")) {
 		t.Fatal("root under TMPDIR not treated as temporary")
+	}
+}
+
+// setTempDir points os.TempDir at dir on every OS (TMPDIR on Unix, TMP and
+// TEMP on Windows).
+func setTempDir(t *testing.T, dir string) {
+	t.Helper()
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(k, dir)
 	}
 }
