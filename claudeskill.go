@@ -118,7 +118,7 @@ func fetchSkill() claudeSkill {
 			"Use when WebFetch or curl gets an anti-bot challenge (Cloudflare, Akamai), " +
 			"a 403/503, an empty body or an \"enable JavaScript\" wall.",
 		body: "# zvk fetch\n\n" +
-			"`zvk fetch <url>` impersonates " + profileLabel("") + " at the TLS ClientHello,\n" +
+			"`zvk fetch <url>` impersonates a recent Chrome (`--list-profiles` names it) at the TLS ClientHello,\n" +
 			"HTTP/2 SETTINGS and header-order level, which anti-bot edges check and\n" +
 			"WebFetch/curl fail. Access is not guaranteed. It does NOT run JavaScript:\n" +
 			"client-rendered SPAs return their raw HTML shell.\n\n" +
@@ -132,7 +132,8 @@ func fetchSkill() claudeSkill {
 			"zvk fetch --list-profiles                     # all profiles + the default\n" +
 			"```\n\n" +
 			"Status goes to stderr (`-s` silences it); stdout is only the body. Override\n" +
-			"headers with `-A` (User-Agent) and `-H`.\n",
+			"headers with `-A` (User-Agent) and `-H`. The first run builds the\n" +
+			"`zvk-fetch` helper (about a minute); run it with a long timeout.\n",
 	}
 }
 

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -13,6 +15,17 @@ import (
 
 const (
 	zigIndexURL = "https://ziglang.org/download/index.json"
+
+	// The Zig project asks tools to download from community mirrors rather than
+	// ziglang.org, which is a single small server. Mirrors serve every release
+	// and nightly tarball (and its .minisig) flat under the mirror URL; they are
+	// untrusted, since each archive must match the index sha256 and Zig's
+	// minisign signature. See https://ziglang.org/download/community-mirrors/.
+	zigMirrorListURL = "https://ziglang.org/download/community-mirrors.txt"
+
+	// zigMirrorTries caps how many community mirrors are tried before falling
+	// back to ziglang.org, so a run of dead mirrors costs bounded time.
+	zigMirrorTries = 3
 
 	// Zig project's official minisign public key. Source: https://ziglang.org/download/
 	zigMinisignPubkey = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
@@ -107,23 +120,27 @@ func resolveZigAsset(channel, _ string) (toolAsset, error) {
 		return toolAsset{}, err
 	}
 	tarballURL := entry.Tarball
+	filename := path.Base(tarballURL)
 	return toolAsset{
 		version:  entry.Version,
 		url:      tarballURL,
 		sha256:   entry.Shasum,
-		filename: tarballURL,
-		verify: func(tarball []byte, w io.Writer) error {
+		filename: filename,
+		mirrors:  zigMirrorURLs(filename),
+		verify: func(tarball []byte, src string, w io.Writer) error {
 			if os.Getenv("ZVK_NO_MINISIGN") != "" {
 				fmt.Fprintln(w, "[zvk zig] minisign verification skipped (ZVK_NO_MINISIGN set)")
 				return nil
 			}
-			sigURL := tarballURL + ".minisig"
+			sigURL := minisigURL(src)
 			fmt.Fprintf(w, "[zvk zig] fetching %s\n", sigURL)
 			sig, err := downloadToMemory(sigURL)
 			if err != nil {
 				return err
 			}
-			if err := verifyMinisign(tarball, sig, zigMinisignPubkey, path.Base(tarballURL)); err != nil {
+			// The signed file name binds the signature to this exact archive,
+			// whichever source served it.
+			if err := verifyMinisign(tarball, sig, zigMinisignPubkey, filename); err != nil {
 				return fmt.Errorf("minisign verification failed: %w", err)
 			}
 			fmt.Fprintln(w, "[zvk zig] minisign verified")
@@ -236,4 +253,70 @@ func semverGreater(a, b [3]int) bool {
 		}
 	}
 	return false
+}
+
+// zigMirrorURLs returns the mirror download URLs to try for filename, before
+// ziglang.org itself. ZVK_ZIG_MIRROR (comma-separated base URLs, in order;
+// "community" expands to random community mirrors) replaces the default; "off"
+// disables mirrors. The default is a few random community mirrors, which
+// spreads load as the Zig project asks.
+func zigMirrorURLs(filename string) []string {
+	var bases []string
+	switch v := strings.TrimSpace(os.Getenv("ZVK_ZIG_MIRROR")); v {
+	case "off", "none":
+		return nil
+	case "":
+		bases = communityZigMirrors()
+	default:
+		// "community" in the list stands for a few random community mirrors.
+		for _, item := range strings.Split(v, ",") {
+			if strings.TrimSpace(item) == "community" {
+				bases = append(bases, communityZigMirrors()...)
+			} else {
+				bases = append(bases, parseMirrorList(item)...)
+			}
+		}
+	}
+	urls := make([]string, 0, len(bases))
+	for _, b := range bases {
+		urls = append(urls, b+"/"+url.PathEscape(filename)+"?source=zvk")
+	}
+	return urls
+}
+
+// parseMirrorList extracts https base URLs, one per line, without a trailing
+// slash. Anything else (comments, blank lines, plain http) is ignored.
+func parseMirrorList(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimRight(strings.TrimSpace(line), "/")
+		if u, err := url.Parse(line); err == nil && u.Scheme == "https" && u.Host != "" && u.RawQuery == "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// minisigURL is the signature URL for an archive URL: ".minisig" appended to
+// the path, keeping any query (a mirror's ?source=zvk).
+func minisigURL(archiveURL string) string {
+	u, err := url.Parse(archiveURL)
+	if err != nil {
+		return archiveURL + ".minisig"
+	}
+	u.Path += ".minisig"
+	u.RawPath = ""
+	return u.String()
+}
+
+// communityZigMirrors returns up to zigMirrorTries community mirrors in random
+// order. A failure to fetch the list just means no mirrors.
+func communityZigMirrors() []string {
+	list, err := downloadToMemory(zigMirrorListURL)
+	if err != nil {
+		return nil
+	}
+	bases := parseMirrorList(string(list))
+	rand.Shuffle(len(bases), func(i, j int) { bases[i], bases[j] = bases[j], bases[i] })
+	return bases[:min(len(bases), zigMirrorTries)]
 }

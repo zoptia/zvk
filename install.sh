@@ -16,16 +16,25 @@
 #                 (default: https://go.dev)
 #   ZVK_GO_MIRROR flat directory of Go archives, verified against the index
 #                 sha256 (e.g. https://dl.google.com/go/)
+#   ZVK_MIRROR    regional preset: "cn" uses mainland-China sources for Go,
+#                 modules (unless GOPROXY/GOSUMDB are already configured),
+#                 Zig and Node. Verification is unchanged.
 
 set -eu
 
 MODULE="github.com/zoptia/zvk"
 VERSION="${ZVK_VERSION:-latest}"
 ROOT="${ZVK_ROOT:-$HOME/.zvk}"
-export GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}"
-GO_SITE="${ZVK_GO_SITE:-https://go.dev}"
+# GOPROXY / GOSUMDB are deliberately not defaulted here: an exported value
+# would override a proxy the user set with `go env -w` (e.g. goproxy.cn), and
+# Go's own default is already proxy.golang.org.
+case "${ZVK_MIRROR:-}" in
+    cn|CN) ZVK_MIRROR=cn; GO_SITE_DEFAULT=https://golang.google.cn ;;
+    *)     GO_SITE_DEFAULT=https://go.dev ;;
+esac
+GO_SITE="${ZVK_GO_SITE:-$GO_SITE_DEFAULT}"
 GO_SITE="${GO_SITE%/}"
-GO_MIRROR="${ZVK_GO_MIRROR:-}"
+GO_MIRROR="${ZVK_GO_MIRROR:-$GO_SITE/dl}"
 GO_MIRROR="${GO_MIRROR%/}"
 
 fetch() {
@@ -57,11 +66,10 @@ esac
 gover=$(fetch "$GO_SITE/VERSION?m=text" | head -n1)
 godir="$ROOT/go/versions/$gover"
 
-# A managed Go is only trusted if the toolchain is actually complete. The
-# bootstrap download below is a streamed, unverified curl|tar — if a prior run's
-# stream was truncated it leaves bin/go present (it precedes src/ in the archive)
-# but src/ incomplete, which then fails every build with "package ... is not in
-# std". So validate src/ too, not just that bin/go is executable.
+# A managed Go is only trusted if the toolchain is complete: an interrupted
+# extract can leave bin/go present (it precedes src/ in the archive) but src/
+# incomplete, which then fails every build with "package ... is not in std".
+# So validate src/ too, not just that bin/go is executable.
 go_ok() {
     [ -x "$1/bin/go" ] && [ -d "$1/src/runtime" ] && "$1/bin/go" version >/dev/null 2>&1
 }
@@ -71,43 +79,39 @@ if go_ok "$godir"; then
 else
     echo "[zvk] installing managed Go $gover into $godir"
     # Extract into a sibling tmp dir and rename into place only once complete, so
-    # a truncated download never leaves a half-written $godir that the check
-    # above would later mistake for a good install (rename is atomic on the same
+    # an interrupted run never leaves a half-written $godir that the check above
+    # would later mistake for a good install (rename is atomic on the same
     # filesystem; both paths live under $ROOT/go/versions).
     rm -rf "$godir" "$godir.tmp"
     mkdir -p "$godir.tmp"
-    # Go archives wrap everything in a top-level go/ — strip it.
+    # The archive is always checked against the sha256 in the index (as zvk
+    # itself requires), whether it comes from the Go site or a mirror.
+    # Flattening the JSON on braces puts each file entry on its own line.
     goarchive="${gover}.${goos}-${goarch}.tar.gz"
-    if [ -z "$GO_MIRROR" ]; then
-        fetch "$GO_SITE/dl/$goarchive" | tar -xzf - -C "$godir.tmp" --strip-components=1
-    else
-        # A third-party mirror is not trusted: download to a file and check it
-        # against the sha256 in the official index before extracting. Flattening
-        # the JSON on braces puts each file entry on its own line.
-        want=$(fetch "$GO_SITE/dl/?mode=json" | tr -d '\n' | tr '{}' '\n\n' |
-            grep "\"filename\": *\"$goarchive\"" |
-            sed -n 's/.*"sha256": *"\([0-9a-f]\{64\}\)".*/\1/p' | head -n1)
-        if [ -z "$want" ]; then
-            echo "[zvk] no sha256 for $goarchive in $GO_SITE index; aborting" >&2
-            rm -rf "$godir.tmp"
-            exit 1
-        fi
-        tmpar="$godir.tmp.tar.gz"
-        echo "[zvk] downloading $goarchive from $GO_MIRROR"
-        fetch "$GO_MIRROR/$goarchive" > "$tmpar"
-        if command -v sha256sum >/dev/null 2>&1; then
-            got=$(sha256sum "$tmpar" | cut -d' ' -f1)
-        else
-            got=$(shasum -a 256 "$tmpar" | cut -d' ' -f1)
-        fi
-        if [ "$got" != "$want" ]; then
-            echo "[zvk] sha256 mismatch for $goarchive from mirror (got $got, want $want); aborting" >&2
-            rm -rf "$godir.tmp" "$tmpar"
-            exit 1
-        fi
-        tar -xzf "$tmpar" -C "$godir.tmp" --strip-components=1
-        rm -f "$tmpar"
+    want=$(fetch "$GO_SITE/dl/?mode=json" | tr -d '\n' | tr '{}' '\n\n' |
+        grep "\"filename\": *\"$goarchive\"" |
+        sed -n 's/.*"sha256": *"\([0-9a-f]\{64\}\)".*/\1/p' | head -n1)
+    if [ -z "$want" ]; then
+        echo "[zvk] no sha256 for $goarchive in $GO_SITE index; aborting" >&2
+        rm -rf "$godir.tmp"
+        exit 1
     fi
+    tmpar="$godir.tmp.tar.gz"
+    echo "[zvk] downloading $GO_MIRROR/$goarchive"
+    fetch "$GO_MIRROR/$goarchive" > "$tmpar"
+    if command -v sha256sum >/dev/null 2>&1; then
+        got=$(sha256sum "$tmpar" | cut -d' ' -f1)
+    else
+        got=$(shasum -a 256 "$tmpar" | cut -d' ' -f1)
+    fi
+    if [ "$got" != "$want" ]; then
+        echo "[zvk] sha256 mismatch for $goarchive (got $got, want $want); aborting" >&2
+        rm -rf "$godir.tmp" "$tmpar"
+        exit 1
+    fi
+    # Go archives wrap everything in a top-level go/ — strip it.
+    tar -xzf "$tmpar" -C "$godir.tmp" --strip-components=1
+    rm -f "$tmpar"
     if ! go_ok "$godir.tmp"; then
         echo "[zvk] managed Go download looks incomplete (truncated stream?); aborting" >&2
         rm -rf "$godir.tmp"
@@ -116,6 +120,20 @@ else
     mv "$godir.tmp" "$godir"
 fi
 GO="$godir/bin/go"
+
+# ZVK_MIRROR=cn: regional module proxy and checksum database, unless the user
+# already chose them (in the environment, or with `go env -w`, which `go env`
+# reports). sum.golang.google.cn serves the same signed checksum tree.
+if [ "${ZVK_MIRROR:-}" = cn ]; then
+    export ZVK_MIRROR
+    if [ "$("$GO" env GOPROXY)" = "https://proxy.golang.org,direct" ]; then
+        export GOPROXY=https://goproxy.cn,direct
+    fi
+    if [ "$("$GO" env GOSUMDB)" = "sum.golang.org" ]; then
+        export GOSUMDB=sum.golang.google.cn
+    fi
+    echo "[zvk] ZVK_MIRROR=cn: GOPROXY=$("$GO" env GOPROXY) GOSUMDB=$("$GO" env GOSUMDB)"
+fi
 
 # Build & install zvk into <root>/bin via GOBIN. GOTOOLCHAIN=local stops Go from
 # re-downloading a toolchain just to satisfy go.mod — the managed one suffices.

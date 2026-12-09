@@ -29,15 +29,24 @@ jobs:
   # a Zig install. The phase timings in the log show where install time goes,
   # notably on Windows. Pushes only: the proxy can fetch pushed commits, not PRs
   # from forks.
+  # Also exercises `zvk fetch`, which builds the zvk-fetch helper on first use,
+  # and the ZVK_MIRROR=cn source preset (from outside China, so it only proves
+  # the sources work, not their speed).
   install:
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        mirror: [""]
+        include:
+          - { os: ubuntu-latest, mirror: cn }
+          - { os: windows-latest, mirror: cn }
+    name: install (${{ matrix.os }}${{ matrix.mirror && format(', {0}', matrix.mirror) || '' }})
     runs-on: ${{ matrix.os }}
     env:
       ZVK_VERSION: ${{ github.sha }}
+      ZVK_MIRROR: ${{ matrix.mirror }}
       ZVK_NO_MODIFY_PATH: "1"
       ZVK_NO_CLAUDE_MD: "1"
     steps:
@@ -50,6 +59,8 @@ jobs:
           "$ZVK_ROOT/bin/zvk" version
           "$ZVK_ROOT/bin/zig" version
           "$ZVK_ROOT/bin/go" version
+          "$ZVK_ROOT/bin/zvk" fetch -s -f -o "$RUNNER_TEMP/page.html" https://example.com
+          test -s "$RUNNER_TEMP/page.html"
       - name: install.ps1
         if: runner.os == 'Windows'
         shell: powershell
@@ -59,3 +70,8 @@ jobs:
           & "$env:ZVK_ROOT\bin\zvk.exe" version
           & "$env:ZVK_ROOT\bin\zig.cmd" version
           & "$env:ZVK_ROOT\bin\go.cmd" version
+          # zvk fetch logs the one-time build to stderr; under 'Stop', Windows
+          # PowerShell would turn those lines into terminating errors.
+          $ErrorActionPreference = 'Continue'
+          & "$env:ZVK_ROOT\bin\zvk.exe" fetch -s -f -o "$env:RUNNER_TEMP\page.html" https://example.com
+          if ($LASTEXITCODE -ne 0 -or (Get-Item "$env:RUNNER_TEMP\page.html").Length -eq 0) { exit 1 }

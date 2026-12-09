@@ -42,17 +42,38 @@ The installer puts the `zvk` binary into `~/.zvk/bin/`, adds that directory to
 PATH, promotes the freshly downloaded Go to the `stable` channel, and runs `zvk
 zig install` to pull the latest stable Zig.
 
-> Behind a firewall, set a module proxy first:
-> `export GOPROXY=https://<your-proxy>,direct` (PowerShell: `$env:GOPROXY=...`).
-> `ZVK_GO_SITE` and `ZVK_GO_MIRROR` redirect the Go release index and archive
-> downloads, e.g. `ZVK_GO_MIRROR=https://dl.google.com/go/`.
+### Mainland China
+
+Set `ZVK_MIRROR=cn` and fetch the installer from jsDelivr:
+
+```sh
+curl -fsSL https://cdn.jsdelivr.net/gh/zoptia/zvk@main/install.sh | ZVK_MIRROR=cn sh
+```
+
+```powershell
+$env:ZVK_MIRROR='cn'; irm https://cdn.jsdelivr.net/gh/zoptia/zvk@main/install.ps1 | iex
+```
+
+`ZVK_MIRROR=cn` uses golang.google.cn for Go, goproxy.cn and
+sum.golang.google.cn for modules (unless you already set `GOPROXY`/`GOSUMDB`,
+including with `go env -w`), a mainland Zig mirror before the community ones,
+and npmmirror for Node. Verification is unchanged: Go archives must match the
+index sha256, Zig archives also Zig's signature, and modules the checksum
+database. Add `export ZVK_MIRROR=cn` to your shell profile so later `zvk`
+commands (updates, `self-update`) keep using these sources.
+
+Each source can also be set on its own: `GOPROXY`, `ZVK_GO_SITE`,
+`ZVK_GO_MIRROR`, `ZVK_ZIG_MIRROR`, `ZVK_NODE_MIRROR` (see
+[Environment variables](#environment-variables)).
 
 ## Update
 
 Updating zvk is just **re-running the installer**, and `self-update` is a
-convenience that does exactly that — it downloads the canonical
-`install.sh`/`install.ps1` and runs it. Keeping the real logic in one place
-means there is a single update path that cannot drift from the install path.
+convenience that does exactly that. It takes `install.sh`/`install.ps1` from the
+release it installs, downloaded with `go mod download` (so through `GOPROXY` and
+checked against the checksum database), falling back to GitHub. Keeping the
+real logic in one place means there is a single update path that cannot drift
+from the install path.
 
 ```sh
 zvk self-update                 # re-run the installer for the latest release
@@ -149,6 +170,10 @@ zvk help
    `golang.org/x/crypto/blake2b`) → extract in pure Go
    (`github.com/ulikunitz/xz` + stdlib `archive/tar`) into
    `~/.zvk/zig/versions/<ver>/`.
+   As the Zig project asks, the archive comes from a few randomly picked
+   [community mirrors](https://ziglang.org/download/community-mirrors/) first,
+   then ziglang.org; a mirror that fails or serves a file failing either check
+   is skipped.
 4. Maintain the channel symlink and the bin symlink.
 5. After a nightly install, remove older nightly builds (`0.X.Y-dev.…`): only
    the newest is kept. Tagged releases and any version a channel still points
@@ -209,7 +234,9 @@ but don't write anything into `~/.claude`).
 2. Skip if already installed.
 3. Otherwise fetch that release's `SHASUMS256.txt`, look up the sha256 for this
    platform's archive, download → verify sha256 → extract in pure Go
-   (`.tar.gz` on POSIX, `.zip` on Windows).
+   (`.tar.gz` on POSIX, `.zip` on Windows). `ZVK_NODE_MIRROR` points all of
+   this at a mirror with the same layout; since the mirror then serves the
+   checksums too, it has to be trusted.
 4. Maintain `node/channels/default` and the `bin/{node,npm,npx}` symlinks.
    Node has a single active pointer (the commands `node`/`npm`/`npx` can't be
    suffixed per channel the way `zig`/`zig-nightly` are), so `lts`/`current`
@@ -266,6 +293,11 @@ that first to see what will change.
    `xclip` on Linux.
 
 ### Browser fingerprints
+
+`zvk fetch` is a separate helper binary, `zvk-fetch`: its TLS libraries are
+about three quarters of zvk's dependency source, so they are not part of the
+regular install. The first `zvk fetch` builds it (about a minute) at the same
+version as zvk, and it is rebuilt automatically after zvk is updated.
 
 `zvk fetch` follows the default Chrome profile in its linked `tls-client` release.
 With `tls-client v1.18.1`, that default is Chrome 150; Chrome 152 and 154 are also available
@@ -342,9 +374,12 @@ toolchains or changing shell configuration.
 | `ZVK_NO_DOCS`        | Skip generating the Zig assistant reference docs        |
 | `ZVK_NO_CLAUDE_MD`   | Generate the docs but don't write into `~/.claude` (no `CLAUDE.md` import, no skills, no `settings.json` defaults) |
 | `ZVK_VERSION`        | Module version the installer builds (`self-update` forwards it) |
-| `GOPROXY`            | Go module proxy used by the installer                   |
+| `ZVK_MIRROR`         | Regional source preset; `cn` fills in the variables below that are unset (see [Mainland China](#mainland-china)) |
+| `GOPROXY`, `GOSUMDB` | Go module proxy and checksum database used by the installer, `self-update` and the `zvk-fetch` build |
 | `ZVK_GO_SITE`        | Go version/index site (default `https://go.dev`) |
 | `ZVK_GO_MIRROR`      | Flat directory of Go archives (e.g. `https://dl.google.com/go/`); verified against the index sha256 |
+| `ZVK_ZIG_MIRROR`     | Comma-separated Zig mirror base URLs tried in order before ziglang.org; `community` = random community mirrors (the default), `off` = ziglang.org only. Archives are verified by sha256 and minisign |
+| `ZVK_NODE_MIRROR`    | Node.js distribution mirror (e.g. `https://cdn.npmmirror.com/binaries/node`); serves the checksums too, so it is trusted |
 
 ## Build from source
 
@@ -367,9 +402,13 @@ Direct dependencies:
 
 - `golang.org/x/crypto` — SSH key serialization and BLAKE2b for minisign.
 - `golang.org/x/sys` — Windows process locking.
-- `github.com/ulikunitz/xz` — pure-Go xz decompression.
-- `github.com/bogdanfinn/tls-client` and `github.com/bogdanfinn/fhttp` — browser
-  TLS/HTTP2 fingerprints and the HTTP client used by `zvk fetch`.
+- `golang.org/x/net` — HTML parsing, to convert Zig's docs to Markdown.
+- `github.com/ulikunitz/xz` — pure-Go xz decompression (Zig ships only
+  `.tar.xz` for macOS and Linux).
+
+Only `zvk-fetch` (built on first use of `zvk fetch`) also uses
+`github.com/bogdanfinn/tls-client` and `github.com/bogdanfinn/fhttp` for browser
+TLS/HTTP2 fingerprints. Installing zvk itself never downloads them.
 
 tar/gz/zip are handled entirely by the standard library (`archive/tar`,
 `compress/gzip`, `archive/zip`); there is no dependency on the system `tar`

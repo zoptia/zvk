@@ -14,7 +14,7 @@ import (
 )
 
 // zvkVersion is the user-facing release version; bumped per GitHub Release.
-const zvkVersion = "0.8.7"
+const zvkVersion = "0.8.8"
 
 // usageError signals a CLI misuse (unknown subcommand, missing arg, bad flag).
 // `main` recognises it and exits with status 2; all other errors exit with 1.
@@ -304,4 +304,22 @@ func validateName(kind, name string) error {
 		return usageErrorf("invalid %s: %q", kind, name)
 	}
 	return nil
+}
+
+// parsePositiveInt parses a non-negative decimal integer of at most 1<<30.
+func parsePositiveInt(s string) (int, error) {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("not a non-negative integer")
+		}
+		n = n*10 + int(c-'0')
+		if n > 1<<30 {
+			return 0, fmt.Errorf("too large")
+		}
+	}
+	if s == "" {
+		return 0, fmt.Errorf("empty")
+	}
+	return n, nil
 }

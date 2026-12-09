@@ -77,9 +77,49 @@ type toolAsset struct {
 	sha256   string // expected hex digest; required (install refuses without one)
 	filename string // drives archive-format dispatch (.zip/.tar.gz/.tar.xz)
 
+	// mirrors are alternative download URLs tried in order before url. Each
+	// candidate is held to the same sha256 (and verify), so a mirror is not
+	// trusted: a failing or tampered one just moves on to the next.
+	mirrors []string
+
 	// verify runs an extra integrity check (e.g. zig minisign) after the sha256
-	// match. It owns its own progress output. nil means no extra check.
-	verify func(tarball []byte, stdout io.Writer) error
+	// match, for the archive downloaded from src. It owns its own progress
+	// output. nil means no extra check.
+	verify func(tarball []byte, src string, stdout io.Writer) error
+}
+
+// fetchAsset downloads the archive from the first candidate URL (mirrors, then
+// the canonical url) that delivers bytes passing sha256 and verify.
+func fetchAsset(asset toolAsset, tag string, stdout io.Writer) ([]byte, error) {
+	candidates := append(append([]string(nil), asset.mirrors...), asset.url)
+	var lastErr error
+	for i, src := range candidates {
+		if i > 0 {
+			fmt.Fprintf(stdout, "%s %v; trying next source\n", tag, lastErr)
+		}
+		fmt.Fprintf(stdout, "%s downloading %s\n", tag, src)
+		tarball, err := downloadWithProgress(src, tag, stdout)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		fmt.Fprintf(stdout, "%s downloaded %d bytes\n", tag, len(tarball))
+		// The digest is mandatory: an index (or ZVK_GO_SITE) without one must
+		// not let an unverified archive onto PATH.
+		if actual := sha256Hex(tarball); !strings.EqualFold(actual, asset.sha256) {
+			lastErr = fmt.Errorf("sha256 mismatch from %s\n  expected: %s\n  actual:   %s", src, asset.sha256, actual)
+			continue
+		}
+		fmt.Fprintf(stdout, "%s sha256 verified\n", tag)
+		if asset.verify != nil {
+			if err := asset.verify(tarball, src, stdout); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		return tarball, nil
+	}
+	return nil, lastErr
 }
 
 // binSpec is one bin/ entry. exe is the executable path relative to a version
@@ -235,23 +275,9 @@ func toolchainInstall(tc *toolchain, channel, requestedRaw string, stdout io.Wri
 	if tc.complete(versionDir, channel) {
 		fmt.Fprintf(stdout, "%s %s already installed at %s\n", tag, asset.version, versionDir)
 	} else {
-		fmt.Fprintf(stdout, "%s downloading %s\n", tag, asset.url)
-		tarball, err := downloadWithProgress(asset.url, tag, stdout)
+		tarball, err := fetchAsset(asset, tag, stdout)
 		if err != nil {
 			return err
-		}
-		fmt.Fprintf(stdout, "%s downloaded %d bytes\n", tag, len(tarball))
-
-		// The digest is mandatory: an index (or ZVK_GO_SITE) without one must
-		// not let an unverified archive onto PATH.
-		if actual := sha256Hex(tarball); !strings.EqualFold(actual, asset.sha256) {
-			return fmt.Errorf("sha256 mismatch\n  expected: %s\n  actual:   %s", asset.sha256, actual)
-		}
-		fmt.Fprintf(stdout, "%s sha256 verified\n", tag)
-		if asset.verify != nil {
-			if err := asset.verify(tarball, stdout); err != nil {
-				return err
-			}
 		}
 
 		fmt.Fprintf(stdout, "%s extracting to %s\n", tag, versionDir)
@@ -633,7 +659,9 @@ func lookPathExcluding(name, exclude string) string {
 	}
 	excludeClean := filepath.Clean(exclude)
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || filepath.Clean(dir) == excludeClean {
+		// Windows paths are case-insensitive: C:\Users\x\.zvk\bin and
+		// c:\users\x\.zvk\Bin are zvk's own bin, not a shadowing copy.
+		if dir == "" || samePathName(filepath.Clean(dir), excludeClean) {
 			continue
 		}
 		cand := filepath.Join(dir, exe)
@@ -670,4 +698,13 @@ func aptPkg(name string) string {
 		return "golang-go"
 	}
 	return name
+}
+
+// samePathName compares two cleaned paths the way the OS does: exactly on
+// POSIX, case-insensitively on Windows.
+func samePathName(a, b string) bool {
+	if isWindows() {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }

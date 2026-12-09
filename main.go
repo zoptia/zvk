@@ -31,6 +31,7 @@ Run ` + "`zvk <tool> help`" + ` for subcommand details. Install root defaults to
 
 func main() {
 	stdout := os.Stdout
+	applyMirrorPreset()
 
 	if len(os.Args) < 2 {
 		fmt.Fprint(stdout, usage)

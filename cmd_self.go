@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -132,27 +133,44 @@ func runSelfUpdate(args []string, stdout io.Writer) error {
 	scriptURL := "https://raw.githubusercontent.com/" + repo + "/main/" + scriptName
 
 	fmt.Fprintf(stdout, "[zvk] current %s; self-update re-runs the installer\n", zvkVersion)
-	fmt.Fprintf(stdout, "[zvk] installer: %s\n", scriptURL)
 	if version != "" {
 		fmt.Fprintf(stdout, "[zvk] target version: %s\n", version)
 	}
 	if dryRun {
-		fmt.Fprintf(stdout, "[zvk] dry-run: would download and run %s\n", scriptURL)
+		fmt.Fprintf(stdout, "[zvk] dry-run: would run %s from %s (via GOPROXY), or else %s\n", scriptName, modulePath, scriptURL)
 		return nil
 	}
 
-	script, err := downloadToMemory(scriptURL)
-	if err != nil {
-		return fmt.Errorf("fetch installer: %w", err)
-	}
 	tmp, err := os.MkdirTemp("", "zvk-selfupdate-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	scriptPath := filepath.Join(tmp, scriptName)
-	if err := os.WriteFile(scriptPath, script, 0o755); err != nil {
-		return err
+
+	// Preferred: take the installer from the module itself, through GOPROXY and
+	// verified by GOSUMDB. That works where raw.githubusercontent.com is
+	// blocked (with a regional GOPROXY), and the script is the one released
+	// with the version it installs, not whatever is on main.
+	scriptPath := ""
+	pinned := version // the exact version handed to the installer
+	if root, err := defaultRoot(); err == nil {
+		if dir, ver, err := downloadModuleSource(root, tmp, version); err == nil {
+			scriptPath = filepath.Join(dir, scriptName)
+			pinned = ver
+			fmt.Fprintf(stdout, "[zvk] installer: %s from %s@%s (via GOPROXY)\n", scriptName, modulePath, ver)
+		} else {
+			fmt.Fprintf(stdout, "[zvk] note: module download failed (%v); using %s\n", err, scriptURL)
+		}
+	}
+	if scriptPath == "" {
+		script, err := downloadToMemory(scriptURL)
+		if err != nil {
+			return fmt.Errorf("fetch installer: %w", err)
+		}
+		scriptPath = filepath.Join(tmp, scriptName)
+		if err := os.WriteFile(scriptPath, script, 0o755); err != nil {
+			return err
+		}
 	}
 
 	var cmd *exec.Cmd
@@ -162,8 +180,8 @@ func runSelfUpdate(args []string, stdout io.Writer) error {
 		cmd = exec.Command("sh", scriptPath)
 	}
 	cmd.Env = os.Environ()
-	if version != "" {
-		cmd.Env = append(cmd.Env, "ZVK_VERSION="+version)
+	if pinned != "" {
+		cmd.Env = append(cmd.Env, "ZVK_VERSION="+pinned)
 	}
 	cmd.Stdout = stdout
 	cmd.Stderr = os.Stderr
@@ -182,7 +200,7 @@ func runSelfUpdate(args []string, stdout io.Writer) error {
 		if out, verr := exec.Command(installed, "version").Output(); verr == nil {
 			now := strings.TrimSpace(strings.TrimPrefix(string(out), "zvk "))
 			switch {
-			case version != "" && now != version:
+			case version != "" && now != strings.TrimPrefix(version, "v"):
 				fmt.Fprintf(stdout, "[zvk] installed %s (requested %s)\n", now, version)
 			case now == zvkVersion:
 				fmt.Fprintf(stdout, "[zvk] version unchanged: %s (already the newest, or GOPROXY served a cached @latest)\n", now)
@@ -192,6 +210,37 @@ func runSelfUpdate(args []string, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// downloadModuleSource fetches the zvk module source at version ("" = latest)
+// with `go mod download`, which goes through GOPROXY and checks GOSUMDB. It
+// returns the extracted (read-only) source dir and the resolved version.
+func downloadModuleSource(root, workDir, version string) (dir, resolved string, err error) {
+	goExe, err := findGo(root)
+	if err != nil {
+		return "", "", err
+	}
+	if version == "" {
+		version = "latest"
+	}
+	cmd := exec.Command(goExe, "mod", "download", "-json", modulePath+"@"+version)
+	cmd.Dir = workDir // outside any module
+	cmd.Stderr = io.Discard
+	out, runErr := cmd.Output()
+	var res struct{ Version, Dir, Error string }
+	if err := json.Unmarshal(out, &res); err != nil {
+		if runErr != nil {
+			return "", "", runErr
+		}
+		return "", "", err
+	}
+	if res.Error != "" {
+		return "", "", errors.New(res.Error)
+	}
+	if res.Dir == "" || res.Version == "" {
+		return "", "", fmt.Errorf("go mod download returned no source dir")
+	}
+	return res.Dir, res.Version, nil
 }
 
 // sameFile reports whether a and b name the same file. A string compare is not

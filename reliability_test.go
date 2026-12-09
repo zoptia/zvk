@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"golang.org/x/crypto/blake2b"
 	"io"
 	"net"
@@ -1033,6 +1035,115 @@ func TestHTMLToMarkdownAndSeries(t *testing.T) {
 	for v, want := range map[string]string{"0.17.1": "0.17", "0.17.0": "0.17", "0.18.0-dev.1295+1fb0e6330": "0.18-dev", "1.0": "1.0"} {
 		if got := zigSeries(v); got != want {
 			t.Errorf("zigSeries(%s) = %s, want %s", v, got, want)
+		}
+	}
+}
+
+func TestZigMirrorURLs(t *testing.T) {
+	const f = "zig-x86_64-linux-0.18.0-dev.1452+1261d08ff.tar.xz"
+	t.Setenv("ZVK_ZIG_MIRROR", "https://a.example/zig/, http://insecure.example ,https://b.example")
+	got := zigMirrorURLs(f)
+	want := []string{"https://a.example/zig/" + f + "?source=zvk", "https://b.example/" + f + "?source=zvk"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("got %q", got)
+	}
+	if s := minisigURL(got[0]); s != "https://a.example/zig/"+f+".minisig?source=zvk" {
+		t.Fatalf("minisig url %q", s)
+	}
+	if s := minisigURL("https://ziglang.org/builds/" + f); s != "https://ziglang.org/builds/"+f+".minisig" {
+		t.Fatalf("official minisig url %q", s)
+	}
+	t.Setenv("ZVK_ZIG_MIRROR", "off")
+	if got := zigMirrorURLs(f); len(got) != 0 {
+		t.Fatalf("off still yields %q", got)
+	}
+}
+
+func TestFetchAssetFallsBackPastBadMirrors(t *testing.T) {
+	good := []byte("the real archive")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tampered/a.zip":
+			w.Write([]byte("evil"))
+		case "/badsig/a.zip", "/good/a.zip":
+			w.Write(good)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	var srcs []string
+	asset := toolAsset{
+		url:     srv.URL + "/good/a.zip",
+		sha256:  sha256Hex(good),
+		mirrors: []string{srv.URL + "/missing/a.zip", srv.URL + "/tampered/a.zip", srv.URL + "/badsig/a.zip"},
+		verify: func(_ []byte, src string, _ io.Writer) error {
+			srcs = append(srcs, src)
+			if strings.Contains(src, "badsig") {
+				return errors.New("bad signature")
+			}
+			return nil
+		},
+	}
+	got, err := fetchAsset(asset, "[t]", io.Discard)
+	if err != nil || !bytes.Equal(got, good) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if len(srcs) != 2 || !strings.HasSuffix(srcs[1], "/good/a.zip") {
+		t.Fatalf("verify sources %q", srcs)
+	}
+	asset.url = srv.URL + "/tampered/a.zip"
+	asset.mirrors = nil
+	if _, err := fetchAsset(asset, "[t]", io.Discard); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("tampered source accepted: %v", err)
+	}
+}
+
+func TestMirrorPresetKeepsUserSettings(t *testing.T) {
+	envFile := filepath.Join(t.TempDir(), "env")
+	os.WriteFile(envFile, []byte("GOPROXY=https://corp.example\n"), 0o644)
+	t.Setenv("GOENV", envFile)
+	t.Setenv("ZVK_MIRROR", "CN")
+	t.Setenv("ZVK_NODE_MIRROR", "https://mine.example/node")
+	for _, k := range []string{"GOPROXY", "GOSUMDB", "ZVK_GO_SITE", "ZVK_ZIG_MIRROR"} {
+		t.Setenv(k, "")
+	}
+	applyMirrorPreset()
+	for k, want := range map[string]string{
+		"GOPROXY":         "", // set with `go env -w`: left to the go command
+		"GOSUMDB":         "sum.golang.google.cn",
+		"ZVK_GO_SITE":     "https://golang.google.cn",
+		"ZVK_NODE_MIRROR": "https://mine.example/node",
+	} {
+		if got := os.Getenv(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if !strings.HasPrefix(os.Getenv("ZVK_ZIG_MIRROR"), "https://") {
+		t.Errorf("zig mirror not preset: %q", os.Getenv("ZVK_ZIG_MIRROR"))
+	}
+}
+
+// The root package must not import the fetch implementation: that would put
+// tls-client and its forks back into every `go install` of zvk.
+func TestRootPackageDoesNotImportFetchDeps(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		af, err := parser.ParseFile(fset, f, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range af.Imports {
+			if p := strings.Trim(imp.Path.Value, `"`); strings.Contains(p, "bogdanfinn") || strings.HasSuffix(p, "/internal/fetch") {
+				t.Errorf("%s imports %s", f, p)
+			}
 		}
 	}
 }

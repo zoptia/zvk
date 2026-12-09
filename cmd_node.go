@@ -4,14 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
 const (
-	nodeIndexURL = "https://nodejs.org/dist/index.json"
-	nodeDistURL  = "https://nodejs.org/dist/"
+	nodeDefaultDist = "https://nodejs.org/dist"
 
 	// Node has one active pointer (like go's `stable`), not parallel channels:
 	// node/npm/npx are single commands, so two channels would fight over bin/node.
@@ -83,6 +83,17 @@ var nodeTC = &toolchain{
 	listRemote: nodeListRemote,
 }
 
+// nodeDist is the base URL of the Node.js distribution tree (index.json,
+// <version>/SHASUMS256.txt, <version>/<archive>). ZVK_NODE_MIRROR replaces it
+// with a mirror of the same layout, e.g. https://cdn.npmmirror.com/binaries/node.
+// The mirror is trusted: it serves the checksums as well as the archives.
+func nodeDist() string {
+	if v := strings.TrimRight(strings.TrimSpace(os.Getenv("ZVK_NODE_MIRROR")), "/"); v != "" {
+		return v
+	}
+	return nodeDefaultDist
+}
+
 // nodeExeRel is the node executable path relative to a version dir: under bin/
 // on POSIX, at the archive root on Windows.
 func nodeExeRel() string {
@@ -150,7 +161,7 @@ func resolveNodeAsset(_, requested string) (toolAsset, error) {
 	if err != nil {
 		return toolAsset{}, err
 	}
-	data, err := downloadToMemory(nodeIndexURL)
+	data, err := downloadToMemory(nodeDist() + "/index.json")
 	if err != nil {
 		return toolAsset{}, err
 	}
@@ -169,7 +180,7 @@ func resolveNodeAsset(_, requested string) (toolAsset, error) {
 		ext = ".zip"
 	}
 	filename := "node-" + version + "-" + osArch + ext
-	base := nodeDistURL + version + "/"
+	base := nodeDist() + "/" + version + "/"
 
 	shaText, err := downloadToMemory(base + "SHASUMS256.txt")
 	if err != nil {
@@ -228,7 +239,7 @@ func nodeShaFor(shaText []byte, filename string) (string, error) {
 
 func nodeListRemote(stdout io.Writer) error {
 	fmt.Fprintln(stdout, "Fetching remote release index...")
-	data, err := downloadToMemory(nodeIndexURL)
+	data, err := downloadToMemory(nodeDist() + "/index.json")
 	if err != nil {
 		return err
 	}

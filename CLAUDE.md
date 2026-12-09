@@ -47,9 +47,18 @@ zvk distributes itself **from source**, not as a prebuilt binary:
   re-links, no re-download), and `zvk zig install`. That managed Go is both
   zvk's build dependency and its default `go`. Re-running the script
   repairs/upgrades in place.
-- `self-update` (`cmd_self.go`) is a thin convenience: it downloads the
-  canonical `install.sh`/`install.ps1` and executes it. The installer is the
-  single update path — there are not two code paths that can drift.
+- `self-update` (`cmd_self.go`) is a thin convenience: it runs the
+  `install.sh`/`install.ps1` of the release it installs, obtained with `go mod
+  download -json github.com/zoptia/zvk@<version>` (through GOPROXY, checked by
+  GOSUMDB; works where GitHub raw is blocked), falling back to GitHub raw `main`.
+  The installer is the single update path — there are not two code paths that
+  can drift.
+- The installers always verify the Go archive against the index sha256 (go.dev
+  or a mirror alike) and never set `GOPROXY`/`GOSUMDB` themselves: an exported
+  value would override a user's `go env -w` setting.
+- `zvk fetch`'s TLS-fingerprinting dependencies are ~75% of the module source,
+  so they live in a separate package that `go install github.com/zoptia/zvk`
+  never builds (or downloads); see `cmd_fetch.go` below.
 
 Why source-install over a downloaded binary: a locally compiled binary carries
 no Mark-of-the-Web, so it avoids the SmartScreen/Gatekeeper prompts that hit
@@ -102,8 +111,13 @@ real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`
 - `cmd_{zig,go,node}.go` — one `toolchain` driver each: index parsing, target
   mapping, verification (zig minisign, go/node sha256, node SHASUMS256.txt),
   channel set, bin layout. Adding a toolchain = one more driver here.
+  A driver can list `toolAsset.mirrors`: `fetchAsset` (`toolchain.go`) tries
+  them before the canonical URL, holding each to the same sha256 + `verify`, so
+  mirrors are never trusted. Zig uses the official community-mirror list
+  (`zigMirrorURLs`, `?source=zvk`, the `.minisig` from the same source).
+- `mirror.go` — `ZVK_MIRROR` regional presets, applied at startup in `main`.
 - `cmd_{ssh,self}.go` — ssh key management; combined status, self-install, and
-  `self-update` (downloads + re-runs the installer).
+  `self-update` (gets the release's installer via `go mod download` and runs it).
 - `cmd_app.go` — the `app` command: install assorted tools/apps that are NOT
   version-managed toolchains (Homebrew, Claude Code, winget, scoop). These have
   no channels or version switching, so they live outside the toolchain driver as
@@ -132,8 +146,16 @@ real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`
   wrapped in `sudo` (stdin passed through). `primaryIPv4` uses a UDP `net.Dial`
   to read the default-route interface IP cross-platform (no `ip`/`ifconfig`
   parsing). `--dry-run` prints commands without running them.
-- `cmd_fetch.go` — a single-shot HTTP client using `tls-client` and `fhttp`.
-  Default transport follows `profiles.DefaultClientProfile` in the linked library
+- `cmd_fetch.go` — only a launcher. `zvk fetch` execs `<root>/bin/zvk-fetch`,
+  first building it with `go install github.com/zoptia/zvk/cmd/zvk-fetch@<v>`
+  (managed Go, else PATH `go`) where `<v>` is this binary's own module version
+  from `debug.ReadBuildInfo` (`ZVK_VERSION` overrides; a local `(devel)` build
+  uses `v<zvkVersion>`). `<root>/bin/.zvk-fetch.version` records the build, so a
+  zvk update triggers a rebuild. The root package must never import
+  `internal/fetch`, or every install pulls tls-client back in.
+- `internal/fetch` + `cmd/zvk-fetch` — the fetch implementation: a single-shot
+  HTTP client using `tls-client` and `fhttp`. `-o` writes atomically (temp file
+  + rename, nothing on `--fail`). Default transport follows `profiles.DefaultClientProfile` in the linked library
   (Chrome 150 in tls-client v1.18.1; Chrome 152 and 154 are selectable). Chrome User-Agent
   and Client Hints derive from the selected profile, including PSK variants;
   GREASE brands and ordering use Chromium's major-version seed. Non-Chrome
@@ -268,13 +290,14 @@ download+extract pipeline).
 
 ## Conventions
 
-- **Minimal dependencies.** Core toolchain logic uses only `golang.org/x/crypto`
-  (ssh + blake2b), `github.com/ulikunitz/xz`, and `golang.org/x/sys` for Windows
-  process locking (already present transitively). The `fetch` command adds
-  `github.com/bogdanfinn/tls-client` (+ its `fhttp`/`utls` forks) — the one
-  deliberate exception, since real browser TLS fingerprinting can't be done with
-  stdlib `crypto/tls`. `golang.org/x/net/html` (zig docs) comes from a module
-  that tls-client already pulls in. Do not introduce more without a comparably strong reason.
+- **Minimal dependencies.** The zvk binary uses only `golang.org/x/crypto`
+  (ssh + blake2b), `github.com/ulikunitz/xz` (Zig ships only `.tar.xz` on
+  POSIX), `golang.org/x/sys` (Windows process locking) and `golang.org/x/net/html`
+  (zig docs). `zvk-fetch` adds `github.com/bogdanfinn/tls-client` (+ its
+  `fhttp`/`utls` forks), since real browser TLS fingerprinting can't be done with
+  stdlib `crypto/tls`; keep it out of the root package's import graph
+  (`go list -deps . | grep bogdanfinn` must be empty). Do not introduce more
+  without a comparably strong reason.
 - **No subprocess for decompression.** All archive handling is in-process. The
   `exec.Cmd` users are `ssh-add`, `pbcopy`/`wl-copy`/`xclip` (clipboard), the
   installer script invoked by `self-update` (`sh`/`powershell`), and the official
@@ -302,6 +325,9 @@ download+extract pipeline).
 | `ZVK_VERSION` | Module version the installer / `self-update` installs |
 | `GOPROXY` | Go module proxy used by the installer and `self-update` |
 | `ZVK_GO_SITE` | Site serving the Go version/index in go.dev's `/VERSION` + `/dl/?mode=json` layout (default `https://go.dev`); used by the installers and `zvk go` |
+| `ZVK_MIRROR` | Regional preset (`mirror.go`, and the installers): `cn` fills in unset `ZVK_GO_SITE`, `ZVK_NODE_MIRROR`, `ZVK_ZIG_MIRROR`, and `GOPROXY`/`GOSUMDB` unless `go env -w` set them |
+| `ZVK_ZIG_MIRROR` | Zig mirror bases tried before ziglang.org (`community` = random community mirrors, the default; `off` = none). Each candidate must pass sha256 + minisign (`fetchAsset`) |
+| `ZVK_NODE_MIRROR` | Node.js dist mirror (index, SHASUMS256.txt, archives); trusted, since it serves the checksums |
 | `ZVK_GO_MIRROR` | Flat directory of Go release archives (e.g. `https://dl.google.com/go/`); archives are verified against the sha256 in `ZVK_GO_SITE`'s index |
 
 ## Release / version bumps

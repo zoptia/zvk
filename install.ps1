@@ -15,6 +15,9 @@
 #                 (default: https://go.dev)
 #   ZVK_GO_MIRROR flat directory of Go archives, verified against the index
 #                 sha256 (e.g. https://dl.google.com/go/)
+#   ZVK_MIRROR    regional preset: "cn" uses mainland-China sources for Go,
+#                 modules (unless GOPROXY/GOSUMDB are already configured),
+#                 Zig and Node. Verification is unchanged.
 
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 redraws the progress bar for every chunk Invoke-WebRequest
@@ -24,9 +27,12 @@ $ProgressPreference = 'SilentlyContinue'
 $Module  = 'github.com/zoptia/zvk'
 $Version = if ($env:ZVK_VERSION) { $env:ZVK_VERSION } else { 'latest' }
 $Root    = if ($env:ZVK_ROOT)    { $env:ZVK_ROOT }    else { Join-Path $HOME '.zvk' }
-if (-not $env:GOPROXY) { $env:GOPROXY = 'https://proxy.golang.org,direct' }
-$GoSite   = if ($env:ZVK_GO_SITE)   { $env:ZVK_GO_SITE.TrimEnd('/') }   else { 'https://go.dev' }
-$GoMirror = if ($env:ZVK_GO_MIRROR) { $env:ZVK_GO_MIRROR.TrimEnd('/') } else { '' }
+# GOPROXY / GOSUMDB are deliberately not defaulted here: a process value would
+# override a proxy the user set with `go env -w` (e.g. goproxy.cn), and Go's
+# own default is already proxy.golang.org.
+$Cn       = $env:ZVK_MIRROR -eq 'cn'   # -eq is case-insensitive
+$GoSite   = if ($env:ZVK_GO_SITE)   { $env:ZVK_GO_SITE.TrimEnd('/') }   elseif ($Cn) { 'https://golang.google.cn' } else { 'https://go.dev' }
+$GoMirror = if ($env:ZVK_GO_MIRROR) { $env:ZVK_GO_MIRROR.TrimEnd('/') } else { "$GoSite/dl" }
 
 # Phase timing: printed so a slow install shows where the time went.
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -100,22 +106,18 @@ if (Test-GoOk $godir) {
     if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
     $zip = Join-Path $env:TEMP "$gover.windows-$arch.zip"
     $goarchive = "$gover.windows-$arch.zip"
-    if (-not $GoMirror) {
-        Download-File "$GoSite/dl/$goarchive" $zip
-    } else {
-        # A third-party mirror is not trusted: check the archive against the
-        # sha256 in the official index before extracting.
-        $want = (Invoke-RestMethod "$GoSite/dl/?mode=json").files |
-            Where-Object { $_.filename -eq $goarchive } |
-            Select-Object -First 1 -ExpandProperty sha256
-        if (-not $want) { throw "[zvk] no sha256 for $goarchive in $GoSite index; aborting" }
-        Write-Host "[zvk] downloading $goarchive from $GoMirror"
-        Download-File "$GoMirror/$goarchive" $zip
-        $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-        if ($got -ne $want) {
-            Remove-Item $zip
-            throw "[zvk] sha256 mismatch for $goarchive from mirror (got $got, want $want); aborting"
-        }
+    # The archive is always checked against the sha256 in the index (as zvk
+    # itself requires), whether it comes from the Go site or a mirror.
+    $want = (Invoke-RestMethod "$GoSite/dl/?mode=json").files |
+        Where-Object { $_.filename -eq $goarchive } |
+        Select-Object -First 1 -ExpandProperty sha256
+    if (-not $want) { throw "[zvk] no sha256 for $goarchive in $GoSite index; aborting" }
+    Write-Host "[zvk] downloading $GoMirror/$goarchive"
+    Download-File "$GoMirror/$goarchive" $zip
+    $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+    if ($got -ne $want) {
+        Remove-Item $zip
+        throw "[zvk] sha256 mismatch for $goarchive (got $got, want $want); aborting"
     }
     # Archives wrap everything in a top-level go\ — extract, validate, then lift
     # that go\ dir into place. ZipFile is used instead of Expand-Archive, which is
@@ -133,6 +135,16 @@ if (Test-GoOk $godir) {
     Write-Phase "managed Go $gover ready"
 }
 $goexe = Join-Path $godir 'bin\go.exe'
+
+# ZVK_MIRROR=cn: regional module proxy and checksum database, unless the user
+# already chose them (in the environment, or with `go env -w`, which `go env`
+# reports). sum.golang.google.cn serves the same signed checksum tree.
+if ($Cn) {
+    $env:ZVK_MIRROR = 'cn'
+    if ((& $goexe env GOPROXY) -eq 'https://proxy.golang.org,direct') { $env:GOPROXY = 'https://goproxy.cn,direct' }
+    if ((& $goexe env GOSUMDB) -eq 'sum.golang.org') { $env:GOSUMDB = 'sum.golang.google.cn' }
+    Write-Host "[zvk] ZVK_MIRROR=cn: GOPROXY=$(& $goexe env GOPROXY) GOSUMDB=$(& $goexe env GOSUMDB)"
+}
 
 # Build & install zvk into <root>\bin via GOBIN. GOTOOLCHAIN=local stops Go from
 # re-downloading a toolchain just to satisfy go.mod — the managed one suffices.
