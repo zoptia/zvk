@@ -182,6 +182,23 @@ func testToolchain() *toolchain {
 	}
 }
 
+// putLauncher gives root a (fake) zvk-shim launcher, so that on Windows bin
+// entries are <link>.exe + <link>.shim as in a real install, not the .cmd
+// fallback. It is unused elsewhere.
+func putLauncher(t *testing.T, root string) {
+	t.Helper()
+	putFile(t, filepath.Join(binDir(root), shimLauncherName), "launcher")
+}
+
+// binTargetFile is the file that records where bin/<link> points: the symlink
+// itself on POSIX, the .shim file on Windows.
+func binTargetFile(root, link string) string {
+	if isWindows() {
+		return filepath.Join(binDir(root), link+".shim")
+	}
+	return filepath.Join(binDir(root), link)
+}
+
 func TestInstallFailureRetryAndActivation(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("ZVK_ROOT", root)
@@ -245,6 +262,7 @@ func TestActivationFailurePreservesOldVersion(t *testing.T) {
 			putFile(t, filepath.Join(tc.dirs.versionDir(root, version), name), version)
 		}
 	}
+	putLauncher(t, root)
 	if err := tc.activate(root, "stable", "1.0"); err != nil {
 		t.Fatal(err)
 	}
@@ -451,10 +469,11 @@ func TestReceiveOnceRejectsConcurrentTransfer(t *testing.T) {
 func TestActivationRollsBackAfterWriteFailure(t *testing.T) {
 	root := t.TempDir()
 	tc := testToolchain()
+	putLauncher(t, root)
 	if err := tc.activate(root, "stable", "1.0"); err != nil {
 		t.Fatal(err)
 	}
-	primary := filepath.Join(binDir(root), binEntryName("test-tool"))
+	primary := binTargetFile(root, "test-tool")
 	before, err := snapshotEntry(primary)
 	if err != nil {
 		t.Fatal(err)
