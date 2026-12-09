@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -177,6 +178,70 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+// writeUserFile replaces a file the user owns (shell rc, ~/.claude files)
+// atomically. A symlink is followed to its target — even a dangling one — so
+// links managed by a dotfiles tool survive, and the existing permission bits
+// are kept (defaultMode applies to a new file). A crash or full disk never
+// leaves the file truncated, unlike os.WriteFile.
+func writeUserFile(path string, data []byte, defaultMode os.FileMode) error {
+	target, err := resolveUserPath(path)
+	if err != nil {
+		return err
+	}
+	mode := defaultMode
+	if info, err := os.Stat(target); err == nil {
+		mode = info.Mode().Perm()
+	}
+	return writeFileAtomic(target, data, mode)
+}
+
+// resolveUserPath follows symlinks at path (up to a small limit) and returns
+// the final target, which need not exist yet.
+func resolveUserPath(path string) (string, error) {
+	for range 16 {
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			if err != nil && !os.IsNotExist(err) {
+				return "", err
+			}
+			return path, nil
+		}
+		link, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(path), link)
+		}
+		path = link
+	}
+	return "", fmt.Errorf("%s: too many levels of symbolic links", path)
+}
+
+// validSHA256 reports whether s is a hex-encoded SHA-256 digest.
+func validSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// writeFileIfChanged writes data atomically unless path already holds exactly
+// that content, and reports whether it wrote. Generated assistant docs use it:
+// an unchanged file keeps its mtime, so Claude Code sees no instruction change
+// and does not re-inject it mid-session.
+func writeFileIfChanged(path string, data []byte, mode os.FileMode) (bool, error) {
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+		return false, nil
+	}
+	return true, writeFileAtomic(path, data, mode)
 }
 
 // trimNewlines strips trailing CR/LF characters.

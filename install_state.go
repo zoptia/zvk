@@ -37,6 +37,15 @@ func (tc *toolchain) complete(dir, channel string) bool {
 // Callers hold the toolchain lock. Old incomplete installs are retained until
 // the replacement is ready and restored if publishing fails.
 func (tc *toolchain) installArchive(root, channel string, asset toolAsset, data []byte) error {
+	// An interrupted install (Ctrl-C, crash) leaves its staging directory
+	// behind; with the toolchain lock held, none of them can be in use.
+	if stale, err := filepath.Glob(filepath.Join(root, tc.name, ".install-*")); err == nil {
+		for _, dir := range stale {
+			if !pathExists(filepath.Join(dir, "previous")) { // a failed restore's only copy
+				os.RemoveAll(dir)
+			}
+		}
+	}
 	stage, err := os.MkdirTemp(filepath.Join(root, tc.name), ".install-*")
 	if err != nil {
 		return err

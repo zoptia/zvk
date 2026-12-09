@@ -15,11 +15,47 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
       - run: go test -race ./...
       - run: go vet ./...
       - run: go build ./...
+
+  # Runs the real installers end to end against this commit, as a user would:
+  # managed Go download, `go install` from the module proxy, self-install and
+  # a Zig install. The phase timings in the log show where install time goes,
+  # notably on Windows. Pushes only: the proxy can fetch pushed commits, not PRs
+  # from forks.
+  install:
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      ZVK_VERSION: ${{ github.sha }}
+      ZVK_NO_MODIFY_PATH: "1"
+      ZVK_NO_CLAUDE_MD: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - name: install.sh
+        if: runner.os != 'Windows'
+        run: |
+          export ZVK_ROOT="$RUNNER_TEMP/zvk"
+          sh install.sh
+          "$ZVK_ROOT/bin/zvk" version
+          "$ZVK_ROOT/bin/zig" version
+          "$ZVK_ROOT/bin/go" version
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:ZVK_ROOT = Join-Path $env:RUNNER_TEMP 'zvk'
+          .\install.ps1
+          & "$env:ZVK_ROOT\bin\zvk.exe" version
+          & "$env:ZVK_ROOT\bin\zig.cmd" version
+          & "$env:ZVK_ROOT\bin\go.cmd" version

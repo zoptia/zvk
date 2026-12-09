@@ -1,12 +1,16 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+
 	"archive/tar"
 	"archive/zip"
 	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/blake2b"
 	"io"
 	"net"
 	"net/http"
@@ -758,5 +762,277 @@ func TestZigReleaseNotesFallBackWithinSeries(t *testing.T) {
 	}
 	if _, _, err := fetchZigReleaseNotes("0.13.0", get); err == nil || !strings.Contains(err.Error(), url("0.13.0")) {
 		t.Fatalf("expected the exact version's error, got %v", err)
+	}
+}
+
+func TestZipParallelExtraction(t *testing.T) {
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	want := map[string]string{}
+	for i := range 600 {
+		name := fmt.Sprintf("go/d%d/sub%d/f%d.txt", i%7, i%13, i)
+		want[filepath.FromSlash(strings.TrimPrefix(name, "go/"))] = strings.Repeat(fmt.Sprint(i), i%50+1)
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Write([]byte(want[filepath.FromSlash(strings.TrimPrefix(name, "go/"))]))
+	}
+	if _, err := w.Create("go/empty/"); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+
+	dest := t.TempDir()
+	if err := extractZip(b.Bytes(), dest, 1); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range want {
+		got, err := os.ReadFile(filepath.Join(dest, name))
+		if err != nil || string(got) != content {
+			t.Fatalf("%s: %q, %v", name, got, err)
+		}
+	}
+	if info, err := os.Stat(filepath.Join(dest, "empty")); err != nil || !info.IsDir() {
+		t.Fatalf("empty dir not created: %v", err)
+	}
+
+	// Two entries resolving to the same path would race between workers.
+	if err := extractZip(zipBytes(t, "a/x", "b/x"), t.TempDir(), 1); err == nil {
+		t.Fatal("duplicate entries after strip accepted")
+	}
+}
+
+func TestDownloadStallAndLargeBody(t *testing.T) {
+	big := bytes.Repeat([]byte("z"), 3<<20)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/big" {
+			w.Write(big)
+			return
+		}
+		w.Header().Set("Content-Length", "1000")
+		w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		select { // then go silent
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	old := stallTimeout
+	stallTimeout = 200 * time.Millisecond
+	defer func() { stallTimeout = old }()
+
+	got, err := downloadWithProgress(srv.URL+"/big", "[t]", io.Discard)
+	if err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("large body: %d bytes, %v", len(got), err)
+	}
+	start := time.Now()
+	if _, err := downloadToMemory(srv.URL + "/stall"); err == nil || !strings.Contains(err.Error(), "no data received") {
+		t.Fatalf("stalled download: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("stall not detected promptly")
+	}
+}
+
+func TestUserFileWritesFollowLinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles", "bashrc")
+	link := filepath.Join(dir, ".bashrc")
+	if err := os.Symlink(target, link); err != nil { // dangling until written
+		t.Skip("symlinks unsupported:", err)
+	}
+	if err := writeUserFile(link, []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink replaced")
+	}
+	if got, _ := os.ReadFile(target); string(got) != "one\n" {
+		t.Fatalf("target: %q", got)
+	}
+	if info, _ := os.Stat(target); !isWindows() && info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode: %v", info.Mode())
+	}
+}
+
+func TestPathConfiguredIsExact(t *testing.T) {
+	bin := "/home/u/.zvk/bin"
+	for rc, want := range map[string]bool{
+		`export PATH="/home/u/.zvk/bin:$PATH"`:     true,
+		`fish_add_path /home/u/.zvk/bin`:           true,
+		`export PATH="/home/u/.zvk/bin-old:$PATH"`: false,
+		`# nothing here`:                           false,
+	} {
+		if got := pathConfigured([]byte(rc), bin); got != want {
+			t.Errorf("%q: got %v", rc, got)
+		}
+	}
+}
+
+func TestInstallRequiresDigestAndSweepsStaleStaging(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ZVK_ROOT", root)
+	t.Setenv("ZVK_NO_MODIFY_PATH", "1")
+	tc := testToolchain()
+	data := zipBytes(t, "tool", "helper")
+	requests := 0
+	oldClient := httpClient
+	httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})}
+	defer func() { httpClient = oldClient }()
+
+	for _, sum := range []string{"", "abc", strings.Repeat("g", 64)} {
+		tc.resolve = func(string, string) (toolAsset, error) {
+			return toolAsset{version: "1.0", url: "https://unused.invalid/a.zip", filename: "a.zip", sha256: sum}, nil
+		}
+		if err := toolchainInstall(tc, "stable", "latest", io.Discard); err == nil || !strings.Contains(err.Error(), "sha256") {
+			t.Fatalf("sha256 %q: %v", sum, err)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("downloaded %d times without a usable digest", requests)
+	}
+
+	putFile(t, filepath.Join(root, tc.name, ".install-123", "payload", "big"), "left by a crash")
+	tc.resolve = func(string, string) (toolAsset, error) {
+		return toolAsset{version: "1.0", url: "https://unused.invalid/a.zip", filename: "a.zip", sha256: strings.ToUpper(sha256Hex(data))}, nil
+	}
+	if err := toolchainInstall(tc, "stable", "latest", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if pathExists(filepath.Join(root, tc.name, ".install-123")) {
+		t.Fatal("stale staging directory not removed")
+	}
+}
+
+func TestServeDirectoryHidesDotfilesAndEscapes(t *testing.T) {
+	dir := t.TempDir()
+	putFile(t, filepath.Join(dir, "site", "index.html"), "hello")
+	putFile(t, filepath.Join(dir, "site", ".env"), "SECRET=1")
+	putFile(t, filepath.Join(dir, "site", ".git", "config"), "secret")
+	putFile(t, filepath.Join(dir, "outside.txt"), "outside")
+	symlinks := os.Symlink(filepath.Join(dir, "outside.txt"), filepath.Join(dir, "site", "escape.txt")) == nil
+
+	root, err := os.OpenRoot(filepath.Join(dir, "site"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	srv := httptest.NewServer(http.FileServerFS(hiddenDotfilesFS{root.FS()}))
+	defer srv.Close()
+	get := func(p string) (int, string) {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := get("/index.html"); code != 200 || body != "hello" {
+		t.Fatalf("index: %d %q", code, body)
+	}
+	for _, p := range []string{"/.env", "/.git/config", "/.git/"} {
+		if code, _ := get(p); code != 404 {
+			t.Errorf("%s: %d, want 404", p, code)
+		}
+	}
+	if _, listing := get("/"); strings.Contains(listing, ".env") || strings.Contains(listing, ".git") {
+		t.Errorf("listing shows dotfiles:\n%s", listing)
+	}
+	if symlinks {
+		if code, body := get("/escape.txt"); code == 200 || strings.Contains(body, "outside") {
+			t.Errorf("symlink out of the tree served: %d %q", code, body)
+		}
+	}
+
+	if err := runServe([]string{"--once", dir}, io.Discard); err == nil || !strings.Contains(err.Error(), "--once") {
+		t.Errorf("--once with a directory: %v", err)
+	}
+}
+
+func TestReceiveRefusesDotfileNames(t *testing.T) {
+	dest := t.TempDir()
+	for _, name := range []string{"/.bash_profile", "/.ssh", "/x/.profile"} {
+		target, _, err := receiveBody(dest, true, name, 7, strings.NewReader("payload"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if base := filepath.Base(target); strings.HasPrefix(base, ".") || filepath.Dir(target) != dest {
+			t.Errorf("%s saved as %s", name, target)
+		}
+	}
+}
+
+func TestSmallInputValidation(t *testing.T) {
+	if validateKeyName("work.pub") == nil || validateKeyName("WORK.PUB") == nil {
+		t.Error("key name ending in .pub accepted")
+	}
+	if validateKeyName("work") != nil {
+		t.Error("plain key name rejected")
+	}
+	if _, err := parsePositiveInt("99999999999999999999999"); err == nil {
+		t.Error("overflowing integer accepted")
+	}
+	if err := runServe([]string{"--port", "99999", "--local", "."}, io.Discard); err == nil || !strings.Contains(err.Error(), "port") {
+		t.Errorf("--port 99999: %v", err)
+	}
+	f := filepath.Join(t.TempDir(), "zvk")
+	putFile(t, f, "x")
+	if !sameFile(f, filepath.Join(filepath.Dir(f), ".", "zvk")) || sameFile(f, f+"2") {
+		t.Error("sameFile")
+	}
+}
+
+func TestMinisignTrustedComment(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	keyID := []byte("12345678")
+	pubB64 := base64.StdEncoding.EncodeToString(append(append([]byte("Ed"), keyID...), pub...))
+	data := []byte("tarball bytes")
+	sign := func(comment string) []byte {
+		digest := blake2b.Sum512(data)
+		sig := ed25519.Sign(priv, digest[:])
+		global := ed25519.Sign(priv, append(append([]byte{}, sig...), comment...))
+		return []byte("untrusted comment: x\n" +
+			base64.StdEncoding.EncodeToString(append(append([]byte("ED"), keyID...), sig...)) + "\n" +
+			"trusted comment: " + comment + "\n" +
+			base64.StdEncoding.EncodeToString(global) + "\n")
+	}
+	good := sign("timestamp:1\tfile:zig-a.tar.xz\thashed")
+	if err := verifyMinisign(data, good, pubB64, "zig-a.tar.xz"); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyMinisign(data, good, pubB64, "zig-b.tar.xz"); err == nil {
+		t.Error("signature for another file accepted")
+	}
+	forged := bytes.Replace(good, []byte("file:zig-a.tar.xz"), []byte("file:zig-b.tar.xz"), 1)
+	if err := verifyMinisign(data, forged, pubB64, "zig-b.tar.xz"); err == nil {
+		t.Error("edited trusted comment accepted")
+	}
+	if err := verifyMinisign(data, bytes.Join(bytes.Split(good, []byte("\n"))[:2], []byte("\n")), pubB64, ""); err == nil {
+		t.Error("minisig without trusted comment accepted")
+	}
+}
+
+func TestHTMLToMarkdownAndSeries(t *testing.T) {
+	in := `<html><head><title>x</title><style>h1{}</style></head><body><nav>menu</nav>
+<h2 id="a">Language   Changes <a href="#a">§</a></h2><p>Use <code>@as</code>
+ now.</p><ul><li>one</li><li>two</li></ul><pre><code>const x = 1;
+    indented();</code></pre><script>alert(1)</script></body></html>`
+	want := "## Language Changes\n\nUse `@as` now.\n\n- one\n- two\n\n```\nconst x = 1;\n    indented();\n```\n"
+	if got := htmlToMarkdown(strings.NewReader(in)); got != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+	}
+	for v, want := range map[string]string{"0.17.1": "0.17", "0.17.0": "0.17", "0.18.0-dev.1295+1fb0e6330": "0.18-dev", "1.0": "1.0"} {
+		if got := zigSeries(v); got != want {
+			t.Errorf("zigSeries(%s) = %s, want %s", v, got, want)
+		}
 	}
 }

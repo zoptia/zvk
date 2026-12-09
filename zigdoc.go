@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -15,28 +16,55 @@ import (
 //
 // Zig has no stability promise — stdlib and the build system are reorganized
 // across releases — and an LLM's training cut-off lags the current compiler.
-// So after installing a Zig, zvk deterministically lays out the raw material an
-// assistant needs to write code against *this* build instead of from stale
-// memory:
+// So after installing (or switching to) a Zig, zvk lays out the material an
+// assistant needs to write code against *this* build instead of from memory:
 //
-//   <root>/zig/REFERENCE.<channel>.md          version-pinned pointers + topic map
-//   <root>/zig/versions/<ver>/STD_INDEX.md     lightweight stdlib symbol index
-//   <root>/zig/versions/<ver>/release-notes.html   official breaking-change list (snapshot)
-//   <root>/zig/versions/<ver>/ADAPTATION.prompt.md a prompt that produces ADAPTATION.md
-//   <root>/CLAUDE.md (zig section)              command/version rule, @import'd into ~/.claude/CLAUDE.md
+//   <root>/CLAUDE.md (zig section)            always loaded: which command, where the reference is
+//   <root>/zig/REFERENCE.<channel>.md         on demand: how to look things up for that build
+//   <root>/zig/ADAPTATION.<series>.md         written by the assistant once per series (see prompt)
+//   <root>/zig/versions/<ver>/STD_INDEX.md    grep index: one "File.zig: decls" line per std file
+//   <root>/zig/versions/<ver>/LANGREF.md      language reference as grep-friendly text
+//   <root>/zig/versions/<ver>/release-notes.md  official breaking-change list as text
+//   <root>/zig/versions/<ver>/ADAPTATION.prompt.md  the prompt that produces ADAPTATION.<series>.md
 //
-// zvk never calls an LLM: it stages authoritative inputs (notes, index) and a
-// prompt template; understanding the diff is left to the assistant in-session
-// (it writes ADAPTATION.md from the prompt). Everything here is best-effort —
-// a failure prints an advisory and never fails the install.
+// Context is the budget. The CLAUDE.md section is a few lines and names only
+// the version series ("0.17", "0.18-dev"), so daily nightly updates and patch
+// releases leave it byte-identical and Claude Code's prompt cache keeps hitting.
+// Everything else is read on demand; the large sources (langref ~440 KB, notes
+// ~90 KB) are converted from HTML to Markdown so the assistant can grep their
+// "#" outline and read one section instead of a whole file. The distilled
+// ADAPTATION notes are kept per series, not per build, so they survive nightly
+// pruning and are written once instead of every day.
+//
+// zvk never calls an LLM. Files are rewritten only when their content changes.
+// Everything here is best-effort: a failure prints an advisory and never fails
+// the install.
 //
 // Disable with ZVK_NO_DOCS (skip all of it) or ZVK_NO_CLAUDE_MD (keep the
-// reference docs but don't write/inject CLAUDE.md).
+// reference docs but don't write into ~/.claude).
 // ============================================================================
 
 // zigDocNote prints a non-fatal advisory; doc generation must not break install.
 func zigDocNote(stdout io.Writer, format string, args ...any) {
 	fmt.Fprintf(stdout, "[zvk zig] note: "+format+"\n", args...)
+}
+
+// zigSeries is the part of a version that changes the language and std: the
+// minor series for a release ("0.17.1" → "0.17") or "<minor>-dev" for a
+// nightly ("0.18.0-dev.1295+1fb0e6330" → "0.18-dev").
+func zigSeries(version string) string {
+	base, dev := version, false
+	if i := strings.IndexByte(version, '-'); i >= 0 {
+		base, dev = version[:i], true
+	}
+	parts := strings.Split(base, ".")
+	if len(parts) >= 2 {
+		base = parts[0] + "." + parts[1]
+	}
+	if dev {
+		return base + "-dev"
+	}
+	return base
 }
 
 func writeZigDocs(root, version, channel string, stdout io.Writer) {
@@ -47,60 +75,90 @@ func writeZigDocs(root, version, channel string, stdout io.Writer) {
 	if err != nil {
 		absRoot = root
 	}
-	versionDir := zigDirs.versionDir(absRoot, version)
-	stdRoot := filepath.Join(versionDir, "lib", "std")
-	zigRoot := filepath.Join(absRoot, "zig")
+	d := zigDocPaths(absRoot, version, channel)
 
-	// release-notes.html — official breaking-change list, snapshotted locally.
-	// Only tagged releases publish one; a nightly ("0.X.Y-dev.N+hash") has no
-	// release-notes.html yet (the would-be URL 404s), so skip the fetch rather
-	// than emit a scary advisory for an expected gap. Nightly's REFERENCE leans
-	// on the master docs + recent std commits instead.
-	notesPath := filepath.Join(versionDir, "release-notes.html")
-	notesURL := zigReleaseNotesURL(version)
-	notesLocal := false
+	// release-notes.md — the official breaking-change list, as text. Only tagged
+	// releases publish notes (a nightly's would-be URL 404s), so nightly points
+	// at the master std commit log instead. An existing snapshot is reused, so
+	// `zig use` works offline.
+	notesURL := ""
 	if channel != "nightly" {
-		data, url, err := fetchZigReleaseNotes(version, downloadToMemory)
-		if err != nil {
+		if url, ok := readNotesSource(d.notes); ok {
+			notesURL = url
+		} else if data, url, err := fetchZigReleaseNotes(version, downloadToMemory); err != nil {
 			zigDocNote(stdout, "could not fetch release notes (%v); REFERENCE keeps the online URL", err)
 		} else {
-			notesURL = url // may be an earlier patch release of the same series
-			if err := writeFileAtomic(notesPath, data, 0o644); err != nil {
+			md := "<!-- Source: " + url + " -->\n\n" + htmlToMarkdown(bytes.NewReader(data))
+			if err := writeFileAtomic(d.notes, []byte(md), 0o644); err != nil {
 				zigDocNote(stdout, "could not save release notes: %v", err)
 			} else {
-				notesLocal = true
+				notesURL = url
+			}
+		}
+		os.Remove(filepath.Join(d.versionDir, "release-notes.html")) // older zvk kept raw HTML
+	}
+
+	// LANGREF.md — the bundled language reference, as text.
+	if !fileExists(d.langref) {
+		if f, err := os.Open(filepath.Join(d.versionDir, "doc", "langref.html")); err == nil {
+			md := htmlToMarkdown(f)
+			f.Close()
+			if err := writeFileAtomic(d.langref, []byte(md), 0o644); err != nil {
+				zigDocNote(stdout, "could not write LANGREF.md: %v", err)
 			}
 		}
 	}
 
-	// STD_INDEX.md — lightweight symbol index over the stdlib top level.
-	indexPath := filepath.Join(versionDir, "STD_INDEX.md")
-	if idx, err := buildStdIndex(version, stdRoot); err != nil {
+	if idx, err := buildStdIndex(version, d.std); err != nil {
 		zigDocNote(stdout, "could not index stdlib: %v", err)
-	} else if err := writeFileAtomic(indexPath, []byte(idx), 0o644); err != nil {
+	} else if _, err := writeFileIfChanged(d.index, []byte(idx), 0o644); err != nil {
 		zigDocNote(stdout, "could not write STD_INDEX.md: %v", err)
 	}
-
-	// ADAPTATION.prompt.md — the trigger for the in-session intelligence layer.
-	promptPath := filepath.Join(versionDir, "ADAPTATION.prompt.md")
-	if err := writeFileAtomic(promptPath, []byte(adaptationPrompt(version, versionDir, notesLocal)), 0o644); err != nil {
+	if _, err := writeFileIfChanged(d.prompt, []byte(adaptationPrompt(version, d, notesURL != "")), 0o644); err != nil {
 		zigDocNote(stdout, "could not write ADAPTATION.prompt.md: %v", err)
 	}
-
-	// REFERENCE.<channel>.md — version-pinned pointers + grep topic map.
-	refPath := filepath.Join(zigRoot, "REFERENCE."+channel+".md")
-	ref := zigReference(channel, version, versionDir, stdRoot, notesPath, notesURL, indexPath, promptPath, notesLocal)
-	if err := writeFileAtomic(refPath, []byte(ref), 0o644); err != nil {
-		zigDocNote(stdout, "could not write %s: %v", filepath.Base(refPath), err)
+	if _, err := writeFileIfChanged(d.reference, []byte(zigReference(channel, version, d, notesURL)), 0o644); err != nil {
+		zigDocNote(stdout, "could not write %s: %v", filepath.Base(d.reference), err)
 	}
 
-	// CLAUDE.md — rebuild the single file the assistant loads; its zig section
-	// (zigClaudeSection) reads the active channels. ZVK_NO_CLAUDE_MD is honoured
-	// inside refreshZvkClaudeMd.
+	// CLAUDE.md — the always-loaded section (zigClaudeSection) reads the
+	// active channels. ZVK_NO_CLAUDE_MD is honoured inside refreshZvkClaudeMd.
 	refreshZvkClaudeMd(absRoot, stdout)
 
-	fmt.Fprintf(stdout, "[zvk zig] Claude Code reference docs written under %s\n", zigRoot)
-	fmt.Fprintf(stdout, "[zvk zig] to generate version-adaptation notes, have Claude run the prompt in:\n        %s\n", promptPath)
+	fmt.Fprintf(stdout, "[zvk zig] Claude Code reference: %s\n", d.reference)
+}
+
+// zigDocs are the paths of one build's reference material.
+type zigDocs struct {
+	versionDir, std, index, langref, notes, prompt, reference, adaptation string
+}
+
+func zigDocPaths(absRoot, version, channel string) zigDocs {
+	vd := zigDirs.versionDir(absRoot, version)
+	zigRoot := filepath.Join(absRoot, "zig")
+	return zigDocs{
+		versionDir: vd,
+		std:        filepath.Join(vd, "lib", "std"),
+		index:      filepath.Join(vd, "STD_INDEX.md"),
+		langref:    filepath.Join(vd, "LANGREF.md"),
+		notes:      filepath.Join(vd, "release-notes.md"),
+		prompt:     filepath.Join(vd, "ADAPTATION.prompt.md"),
+		reference:  filepath.Join(zigRoot, "REFERENCE."+channel+".md"),
+		adaptation: filepath.Join(zigRoot, "ADAPTATION."+zigSeries(version)+".md"),
+	}
+}
+
+// readNotesSource returns the source URL recorded on the first line of a saved
+// release-notes.md.
+func readNotesSource(path string) (string, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	first, _, _ := strings.Cut(string(data), "\n")
+	url, ok := strings.CutPrefix(first, "<!-- Source: ")
+	url, ok2 := strings.CutSuffix(url, " -->")
+	return url, ok && ok2 && url != ""
 }
 
 // zigReleaseNotesURL maps a version to its official release-notes URL. Release
@@ -155,11 +213,9 @@ func fetchZigReleaseNotes(version string, get func(url string) ([]byte, error)) 
 // stdlib symbol index
 // ----------------------------------------------------------------------------
 
-// buildStdIndex scans the top level of lib/std and, for each .zig file, lists
-// its column-0 `pub fn` / `pub const` declarations. It deliberately does NOT
-// recurse or descend into nested scopes — the full tree has ~25k pub decls,
-// which is useless as a single document. Subdirectories are listed as grep
-// entry points.
+// buildStdIndex lists, for each top-level lib/std file, its column-0 `pub`
+// declarations — not the ~25k-decl full tree. Each line carries its file name,
+// so a grep hit says where a symbol lives without reading anything else.
 func buildStdIndex(version, stdRoot string) (string, error) {
 	entries, err := os.ReadDir(stdRoot)
 	if err != nil {
@@ -168,17 +224,11 @@ func buildStdIndex(version, stdRoot string) (string, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Zig %s — stdlib top-level index\n\n", version)
-	b.WriteString("Auto-generated by zvk. Do not edit.\n\n")
-	b.WriteString("Column-0 `pub` declarations per top-level `lib/std` file. This is a\n")
-	b.WriteString("coarse \"which file exports what\" map, not a full symbol table — grep the\n")
-	b.WriteString("listed file (or descend into the listed subdirectory) for the details.\n\n")
-	fmt.Fprintf(&b, "stdlib root: `%s`\n\n", stdRoot)
-
+	fmt.Fprintf(&b, "# Zig %s stdlib index: `File.zig: column-0 pub decls`, relative to `%s`. Grep it; don't read it whole.\n\n", version, stdRoot)
 	var dirs []string
 	for _, e := range entries {
 		if e.IsDir() {
-			dirs = append(dirs, e.Name())
+			dirs = append(dirs, e.Name()+"/")
 			continue
 		}
 		name := e.Name()
@@ -189,22 +239,14 @@ func buildStdIndex(version, stdRoot string) (string, error) {
 		if err != nil || len(syms) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "## %s\n", name)
-		fmt.Fprintf(&b, "%s\n\n", strings.Join(syms, ", "))
+		fmt.Fprintf(&b, "%s: %s\n", name, strings.Join(syms, ", "))
 	}
-
 	if len(dirs) > 0 {
-		b.WriteString("## Subdirectories (grep entry points)\n")
-		for _, d := range dirs {
-			fmt.Fprintf(&b, "- `%s/`\n", d)
-		}
-		b.WriteString("\n")
+		fmt.Fprintf(&b, "\nSubdirectories: %s\n", strings.Join(dirs, " "))
 	}
 	return b.String(), nil
 }
 
-// topLevelPubSymbols returns the names declared by column-0 `pub fn` / `pub
-// const` lines in a .zig file (indentation means nested scope — skipped).
 func topLevelPubSymbols(path string) ([]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -244,136 +286,75 @@ func leadingIdent(s string) string {
 }
 
 // ----------------------------------------------------------------------------
-// REFERENCE.<channel>.md
+// REFERENCE.<channel>.md and the adaptation prompt
 // ----------------------------------------------------------------------------
 
-func zigReference(channel, version, versionDir, stdRoot, notesPath, notesURL, indexPath, promptPath string, notesLocal bool) string {
-	compiler := filepath.Join(versionDir, zigExeName())
-	langref := filepath.Join(versionDir, "doc", "langref.html")
-
+// zigReference is what the assistant reads before writing Zig: a short,
+// search-first guide. Paths are given once; sizes say why not to read the big
+// files whole. notesURL is "" when no local release notes exist.
+func zigReference(channel, version string, d zigDocs, notesURL string) string {
+	kb := func(path string) string {
+		if info, err := os.Stat(path); err == nil {
+			return fmt.Sprintf("%d KB", (info.Size()+512)/1024)
+		}
+		return "missing"
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "# `%s` — %s %s\n\n", zigCmdForChannel(channel), channel, version)
-	b.WriteString("Auto-generated by zvk. Do not edit.\n\n")
-
-	b.WriteString("## When to use\n\n")
+	fmt.Fprintf(&b, "# `%s` — Zig %s (%s)\n\n", zigCmdForChannel(channel), version, channel)
+	b.WriteString("<!-- Generated by zvk; do not edit. -->\n\n")
+	b.WriteString("Your training data predates this Zig and its std API changed since. Verify against the local sources below, not memory.\n\n")
+	fmt.Fprintf(&b, "1. **Read `%s` first if it exists**: distilled notes on what changed in %s. ", d.adaptation, zigSeries(version))
+	fmt.Fprintf(&b, "If it does not, offer to create it by following `%s`; it is written once per series and saves later sessions from re-reading the sources.\n", d.prompt)
+	b.WriteString("2. **Search, don't read whole files** (`grep -n`; for the Markdown files, `grep -n '^#'` gives the outline, then read one section):\n")
+	fmt.Fprintf(&b, "   - std source: `%s` — `grep -rn 'pub fn name' <dir>` gives the exact signature\n", d.std)
+	fmt.Fprintf(&b, "   - std index (%s), one `File.zig: decls` line per file: `%s`\n", kb(d.index), d.index)
+	fmt.Fprintf(&b, "   - language reference (%s): `%s`\n", kb(d.langref), d.langref)
+	if notesURL != "" {
+		fmt.Fprintf(&b, "   - release notes for %s (%s): `%s`\n", zigSeries(version), kb(d.notes), d.notes)
+	}
+	b.WriteString("3. **std entry points** (under the std source dir): I/O `Io.zig` `Io/` · files `fs.zig` `fs/` · HTTP `http.zig` `http/` · process/env `process.zig` · build `Build.zig` `Build/` · `crypto/` · `compress/` `tar.zig` · `json/` · `fmt.zig` · containers `array_list.zig` `hash_map.zig` · allocators `heap/` `mem/Allocator.zig` · `Thread/`\n")
 	if channel == "nightly" {
-		b.WriteString("Use this when a project's `build.zig.zon` `minimum_zig_version` is a\n")
-		b.WriteString("`0.X.Y-dev.NNN+HASH` string higher than the installed release.\n\n")
-		b.WriteString("## ⚠ std drifts daily\n\n")
-		b.WriteString("Nightly std API changes between rebuilds — names, signatures, and modules\n")
-		b.WriteString("are reorganized without notice. The **local** stdlib is the only source\n")
-		b.WriteString("guaranteed to match the compiler being invoked. Online docs may already be\n")
-		b.WriteString("ahead of (or behind) this exact build.\n\n")
-	} else {
-		b.WriteString("Use this when a project's `build.zig.zon` `minimum_zig_version` is ≤ the\n")
-		b.WriteString("version above. The API is frozen for this release — online docs and the\n")
-		b.WriteString("local stdlib agree.\n\n")
+		b.WriteString("\nNightly std changes between builds without notes; the local source is the only reliable reference. ")
+		b.WriteString("For \"it broke after an update\", see https://github.com/ziglang/zig/commits/master/lib/std\n")
 	}
-
-	b.WriteString("## Local references (authoritative for this build)\n\n")
-	fmt.Fprintf(&b, "- Compiler: `%s`\n", compiler)
-	fmt.Fprintf(&b, "- Language reference: `%s`\n", langref)
-	fmt.Fprintf(&b, "- stdlib source root: `%s`\n", stdRoot)
-	fmt.Fprintf(&b, "- stdlib symbol index: `%s`\n", indexPath)
-	if notesLocal {
-		fmt.Fprintf(&b, "- Release notes (local snapshot): `%s`\n", notesPath)
-	}
-	fmt.Fprintf(&b, "- Version-adaptation prompt: `%s`\n", promptPath)
-	b.WriteString("\n")
-
-	b.WriteString("## stdlib topic map (grep starting points)\n\n")
-	for _, t := range zigTopicMap(stdRoot) {
-		fmt.Fprintf(&b, "- %-13s → %s\n", t.topic, t.paths)
-	}
-	b.WriteString("\n")
-
-	b.WriteString("## Online references\n\n")
+	b.WriteString("\nOnline: ")
 	docVer := version
 	if channel == "nightly" {
 		docVer = "master"
 	}
-	fmt.Fprintf(&b, "- std docs: https://ziglang.org/documentation/%s/std/\n", docVer)
-	fmt.Fprintf(&b, "- Language ref: https://ziglang.org/documentation/%s/\n", docVer)
-	if channel == "nightly" {
-		// The tagged notes for this minor don't exist until it ships, so the URL
-		// 404s for a dev build. Flag that and point at master commits — the
-		// authoritative, always-available "what changed" source for nightly.
-		fmt.Fprintf(&b, "- Release notes (in-development; 404s until this minor is released): %s\n", notesURL)
-		b.WriteString("- Recent std commits (diagnose \"broke since last update\"):\n")
-		b.WriteString("  https://github.com/ziglang/zig/commits/master/lib/std\n")
-	} else {
-		fmt.Fprintf(&b, "- Release notes: %s\n", notesURL)
+	fmt.Fprintf(&b, "https://ziglang.org/documentation/%s/ (std: …/std/)", docVer)
+	if notesURL != "" {
+		fmt.Fprintf(&b, " · %s", notesURL)
 	}
 	b.WriteString("\n")
-
-	if channel == "nightly" {
-		b.WriteString("## Known volatile areas\n\n")
-		b.WriteString("- `std.Io` — Reader/Writer, File, Dir reorganized\n")
-		b.WriteString("- `std.process` — env/args API\n")
-		b.WriteString("- Build system — `b.createModule`, root_module field\n")
-		b.WriteString("- HTTP client — moved under `std.Io`\n\n")
-	}
 	return b.String()
 }
 
-type zigTopic struct{ topic, paths string }
-
-// zigTopicMap returns absolute grep starting points per stdlib topic.
-func zigTopicMap(stdRoot string) []zigTopic {
-	p := func(parts ...string) string { return filepath.Join(append([]string{stdRoot}, parts...)...) }
-	pair := func(a, b string) string { return a + "`, `" + b }
-	return []zigTopic{
-		{"I/O", "`" + pair(p("Io.zig"), p("Io")) + "`"},
-		{"Filesystem", "`" + pair(p("fs.zig"), p("fs")) + "`"},
-		{"HTTP", "`" + pair(p("http.zig"), p("http")) + "`"},
-		{"Process/env", "`" + p("process.zig") + "`"},
-		{"Build system", "`" + pair(p("Build.zig"), p("Build")) + "`"},
-		{"Crypto", "`" + p("crypto") + "`"},
-		{"Compression", "`" + pair(p("compress"), p("tar.zig")) + "`"},
-		{"JSON", "`" + p("json") + "`"},
-		{"Formatting", "`" + p("fmt.zig") + "`"},
-		{"Containers", "`" + pair(p("array_list.zig"), p("hash_map.zig")) + "`"},
-		{"Allocators", "`" + pair(p("heap"), p("mem", "Allocator.zig")) + "`"},
-		{"Threading", "`" + p("Thread") + "`"},
-	}
-}
-
-// ----------------------------------------------------------------------------
-// ADAPTATION.prompt.md
-// ----------------------------------------------------------------------------
-
-func adaptationPrompt(version, versionDir string, notesLocal bool) string {
+func adaptationPrompt(version string, d zigDocs, notesLocal bool) string {
+	series := zigSeries(version)
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Adaptation prompt — Zig %s\n\n", version)
-	b.WriteString("Auto-generated by zvk. Do not edit. Feed this to Claude when you want a\n")
-	b.WriteString("version-adaptation cheat sheet for this exact Zig build.\n\n")
-	b.WriteString("---\n\n")
-	fmt.Fprintf(&b, "You are adapting to Zig %s. Read these first:\n\n", version)
-	// A dev build has no local release-notes snapshot (the page 404s until the
-	// minor ships), so send Claude to the always-current master commit log — the
-	// authoritative change source for nightly — instead of a missing file.
+	fmt.Fprintf(&b, "# Adaptation prompt — Zig %s\n\n", series)
+	b.WriteString("<!-- Generated by zvk; do not edit. -->\n\n")
+	fmt.Fprintf(&b, "Write `%s`: a short cheat sheet of what changed in Zig %s that a model trained on older Zig would get wrong. ", d.adaptation, series)
+	b.WriteString("Later sessions read it instead of the sources, so keep it under ~4 KB and make every line count.\n\n")
+	b.WriteString("Sources (search them; don't read whole files):\n\n")
 	if notesLocal {
-		fmt.Fprintf(&b, "- `%s` — official breaking-change list for this version\n", filepath.Join(versionDir, "release-notes.html"))
+		fmt.Fprintf(&b, "- `%s` — official release notes. `grep -n '^#'` for the outline; read the language, std and build-system sections.\n", d.notes)
 	} else {
-		b.WriteString("- https://github.com/ziglang/zig/commits/master/lib/std — recent std changes (no published notes for a dev build; this is the authoritative change source)\n")
+		b.WriteString("- https://github.com/ziglang/zig/commits/master/lib/std — recent std changes (a dev build has no release notes)\n")
 	}
-	fmt.Fprintf(&b, "- `%s` — which stdlib file exports what\n", filepath.Join(versionDir, "STD_INDEX.md"))
-	fmt.Fprintf(&b, "- stdlib source under `%s` — grep to confirm exact signatures\n\n", filepath.Join(versionDir, "lib", "std"))
-	b.WriteString("Then write a file `ADAPTATION.md` next to this prompt containing, concisely:\n\n")
-	b.WriteString("1. **Outdated in my memory** — APIs/idioms you (the model) are likely to\n")
-	b.WriteString("   reach for that are renamed, moved, or removed in this version. For each,\n")
-	b.WriteString("   give the wrong form → the correct form, verified against the local stdlib.\n")
-	b.WriteString("2. **High-risk areas** — modules most likely to bite (I/O, allocators, build\n")
-	b.WriteString("   system), with the current canonical usage.\n")
-	b.WriteString("3. **Quick idioms** — a few copy-pasteable snippets that compile on this build\n")
-	b.WriteString("   (allocator setup, ArrayList, reading a file, a minimal build.zig).\n\n")
-	b.WriteString("Cite the local file/line you verified each claim against. If you cannot\n")
-	b.WriteString("verify a claim locally, mark it UNVERIFIED rather than guessing.\n")
+	fmt.Fprintf(&b, "- `%s` — `File.zig: decls` per std file\n", d.index)
+	fmt.Fprintf(&b, "- `%s` — std source; confirm every signature here\n\n", d.std)
+	b.WriteString("Contents:\n\n")
+	b.WriteString("1. **Outdated in memory**: old form → new form, for renamed, moved or removed APIs and syntax.\n")
+	b.WriteString("2. **High-risk areas** (I/O, allocators, build system): the current canonical usage.\n")
+	b.WriteString("3. **Idioms that compile on this build**: allocator setup, ArrayList, reading a file, a minimal build.zig.\n\n")
+	b.WriteString("Cite the local file:line for each claim. Mark anything you could not verify locally as UNVERIFIED.\n")
 	return b.String()
 }
 
 // ----------------------------------------------------------------------------
-// CLAUDE.md + global @import injection
+// The always-loaded CLAUDE.md section
 // ----------------------------------------------------------------------------
 
 func zigCmdForChannel(channel string) string {
@@ -384,37 +365,30 @@ func zigCmdForChannel(channel string) string {
 }
 
 // zigClaudeSection is the zig part of <root>/CLAUDE.md, loaded into every
-// session: which command is which version, when to pick nightly, and where the
-// per-build reference lives. Kept to a few lines (see claudemd.go). It is ""
-// when no zig channel is active.
+// Claude Code session. It names version series only, so it stays byte-identical
+// across nightly updates and patch releases (stable prompt-cache prefix), and
+// says just enough to pick a command and find the reference. It is "" when no
+// zig channel is active.
 func zigClaudeSection(absRoot string) string {
 	zigRoot := filepath.Join(absRoot, "zig")
 	relVer, _ := zigDirs.readActive(absRoot, "release")
 	nightlyVer, _ := zigDirs.readActive(absRoot, "nightly")
-	if relVer == "" && nightlyVer == "" {
-		return ""
+	ref := func(channel string) string {
+		return "`" + filepath.Join(zigRoot, "REFERENCE."+channel+".md") + "`"
 	}
-	state := func(cmd, ver, channel string) string {
-		if ver == "" {
-			return fmt.Sprintf("`%s` is not installed", cmd)
-		}
-		return fmt.Sprintf("`%s` = %s (%s)", cmd, ver, channel)
-	}
-
 	var b strings.Builder
 	b.WriteString("# Zig (managed by zvk)\n\n")
-	fmt.Fprintf(&b, "- %s; %s.\n", state("zig", relVer, "release"), state("zig-nightly", nightlyVer, "nightly"))
-	b.WriteString("- Use `zig-nightly` only when a project's `build.zig.zon` `minimum_zig_version` is newer than `zig` (a `0.X.Y-dev.N+HASH` string).\n")
-	b.WriteString("- Before writing Zig, read the reference for the build you use (local stdlib index, release notes):")
-	if relVer != "" {
-		fmt.Fprintf(&b, " release `%s`", filepath.Join(zigRoot, "REFERENCE.release.md"))
+	switch {
+	case relVer != "" && nightlyVer != "":
+		fmt.Fprintf(&b, "- `zig` is Zig %s; `zig-nightly` is Zig %s. Use `zig-nightly` only when a project's `build.zig.zon` `minimum_zig_version` is a dev version newer than %s.\n",
+			zigSeries(relVer), zigSeries(nightlyVer), zigSeries(relVer))
+		fmt.Fprintf(&b, "- Before writing Zig, read the reference for the command you use: %s, %s.\n", ref("release"), ref("nightly"))
+	case relVer != "":
+		fmt.Fprintf(&b, "- `zig` is Zig %s. Before writing Zig, read %s.\n", zigSeries(relVer), ref("release"))
+	case nightlyVer != "":
+		fmt.Fprintf(&b, "- `zig-nightly` is Zig %s (`zig` is not installed). Before writing Zig, read %s.\n", zigSeries(nightlyVer), ref("nightly"))
+	default:
+		return ""
 	}
-	if relVer != "" && nightlyVer != "" {
-		b.WriteString(",")
-	}
-	if nightlyVer != "" {
-		fmt.Fprintf(&b, " nightly `%s`", filepath.Join(zigRoot, "REFERENCE.nightly.md"))
-	}
-	b.WriteString(".\n")
 	return b.String()
 }

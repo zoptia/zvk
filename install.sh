@@ -136,7 +136,9 @@ if [ -n "$modcache" ] && [ -d "$modcache/cache/download/$MODULE/@v" ]; then
 fi
 
 echo "[zvk] go install ${MODULE}@${VERSION}"
-GOTOOLCHAIN=local GOBIN="$ROOT/bin" "$GO" install "${MODULE}@${VERSION}"
+# -s -w drops the symbol table and DWARF: a faster link and a ~30% smaller
+# binary. Panics still print function names (pclntab is kept).
+GOTOOLCHAIN=local GOBIN="$ROOT/bin" "$GO" install -ldflags="-s -w" "${MODULE}@${VERSION}"
 
 # Wire up PATH, promote the just-extracted Go to the `stable` channel, then pull
 # Zig. `go use` is a purely local re-link (no index fetch, no download): it

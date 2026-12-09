@@ -74,8 +74,9 @@ type jsonMember struct {
 // setClaudeEnvDefault adds env[key]=value to the settings file unless the key
 // is already present. It reports whether the file was changed.
 func setClaudeEnvDefault(path, key, value string) (bool, error) {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
+	path, err := resolveUserPath(path)
+	if err != nil {
+		return false, err
 	}
 	mode := os.FileMode(0o644)
 	data, err := os.ReadFile(path)

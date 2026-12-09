@@ -60,7 +60,7 @@ func runSelfInstall(stdout io.Writer) error {
 	bd := binDir(root)
 	target := filepath.Join(bd, zvkBinaryName())
 
-	if currentExe == target {
+	if sameFile(currentExe, target) {
 		fmt.Fprintf(stdout, "[zvk] already installed at %s\n", target)
 	} else {
 		if err := os.MkdirAll(bd, 0o755); err != nil {
@@ -192,4 +192,19 @@ func runSelfUpdate(args []string, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// sameFile reports whether a and b name the same file. A string compare is not
+// enough on Windows, where paths are case-insensitive: copying over the running
+// zvk.exe there fails with "Access is denied".
+func sameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ia, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	ib, err := os.Stat(b)
+	return err == nil && os.SameFile(ia, ib)
 }

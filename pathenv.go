@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // setupPath idempotently appends `binDir` to PATH in the user's shell rc file.
@@ -56,7 +57,7 @@ func setupPath(binDir string, stdout io.Writer) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if bytes.Contains(existing, []byte(binDir)) {
+	if pathConfigured(existing, binDir) {
 		fmt.Fprintf(stdout, "[zvk] PATH already configured in %s\n", rcPath)
 		return nil
 	}
@@ -69,13 +70,29 @@ func setupPath(binDir string, stdout io.Writer) error {
 	buf.WriteString("\n# Added by zvk\n")
 	buf.WriteString(line)
 
-	if err := os.MkdirAll(filepath.Dir(rcPath), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(rcPath, buf.Bytes(), 0o644); err != nil {
+	if err := writeUserFile(rcPath, buf.Bytes(), 0o644); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "[zvk] added %s to PATH in %s\n", binDir, rcPath)
 	fmt.Fprintln(stdout, "[zvk] restart your shell or run: exec $SHELL -l")
 	return nil
+}
+
+// pathConfigured reports whether rc already puts binDir on PATH: some line
+// mentions binDir as a whole path, not merely as a prefix of another one
+// (e.g. "/home/u/.zvk/bin-old" does not count for "/home/u/.zvk/bin").
+func pathConfigured(rc []byte, binDir string) bool {
+	for _, line := range strings.Split(string(rc), "\n") {
+		for rest := line; ; {
+			i := strings.Index(rest, binDir)
+			if i < 0 {
+				break
+			}
+			rest = rest[i+len(binDir):]
+			if rest == "" || strings.ContainsRune(`":/' $;`+"\t", rune(rest[0])) {
+				return true
+			}
+		}
+	}
+	return false
 }

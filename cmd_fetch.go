@@ -345,6 +345,9 @@ func parsePositiveInt(s string) (int, error) {
 			return 0, fmt.Errorf("not a non-negative integer")
 		}
 		n = n*10 + int(c-'0')
+		if n > 1<<30 {
+			return 0, fmt.Errorf("too large")
+		}
 	}
 	if s == "" {
 		return 0, fmt.Errorf("empty")

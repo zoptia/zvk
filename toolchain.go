@@ -74,7 +74,7 @@ type channelInfo struct {
 type toolAsset struct {
 	version  string
 	url      string
-	sha256   string // expected hex digest; "" if the index provides none
+	sha256   string // expected hex digest; required (install refuses without one)
 	filename string // drives archive-format dispatch (.zip/.tar.gz/.tar.xz)
 
 	// verify runs an extra integrity check (e.g. zig minisign) after the sha256
@@ -224,6 +224,9 @@ func toolchainInstall(tc *toolchain, channel, requestedRaw string, stdout io.Wri
 		return err
 	}
 	fmt.Fprintf(stdout, "%s version: %s\n", tag, asset.version)
+	if !validSHA256(asset.sha256) {
+		return fmt.Errorf("%s: upstream index has no valid sha256 for %s; refusing to install unverified", tc.name, asset.filename)
+	}
 
 	versionDir := tc.dirs.versionDir(root, asset.version)
 	if err := rejectVersionSymlink(versionDir); err != nil {
@@ -233,19 +236,18 @@ func toolchainInstall(tc *toolchain, channel, requestedRaw string, stdout io.Wri
 		fmt.Fprintf(stdout, "%s %s already installed at %s\n", tag, asset.version, versionDir)
 	} else {
 		fmt.Fprintf(stdout, "%s downloading %s\n", tag, asset.url)
-		tarball, err := downloadToMemory(asset.url)
+		tarball, err := downloadWithProgress(asset.url, tag, stdout)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "%s downloaded %d bytes\n", tag, len(tarball))
 
-		if asset.sha256 != "" {
-			actual := sha256Hex(tarball)
-			if actual != asset.sha256 {
-				return fmt.Errorf("sha256 mismatch\n  expected: %s\n  actual:   %s", asset.sha256, actual)
-			}
-			fmt.Fprintf(stdout, "%s sha256 verified\n", tag)
+		// The digest is mandatory: an index (or ZVK_GO_SITE) without one must
+		// not let an unverified archive onto PATH.
+		if actual := sha256Hex(tarball); !strings.EqualFold(actual, asset.sha256) {
+			return fmt.Errorf("sha256 mismatch\n  expected: %s\n  actual:   %s", asset.sha256, actual)
 		}
+		fmt.Fprintf(stdout, "%s sha256 verified\n", tag)
 		if asset.verify != nil {
 			if err := asset.verify(tarball, stdout); err != nil {
 				return err
@@ -371,6 +373,11 @@ func toolchainUse(tc *toolchain, channel, versionRaw string, stdout io.Writer) e
 		return err
 	}
 	fmt.Fprintf(stdout, "channel '%s' -> %s\n", channel, version)
+	// Side artifacts describe the active version (zig: the Claude Code docs),
+	// so switching must refresh them just like an install does.
+	if tc.postInstall != nil {
+		tc.postInstall(root, version, channel, stdout)
+	}
 	return nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -111,7 +112,7 @@ func runSSHKeygen(args []string, stdout io.Writer) error {
 		id := hex.EncodeToString(pub[:4])
 		name = "id_ed25519_" + id
 	}
-	if err := validateName("key name", name); err != nil {
+	if err := validateKeyName(name); err != nil {
 		return err
 	}
 	if comment == "" {
@@ -386,5 +387,19 @@ func runSSHCopy(args []string, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "[zvk ssh] copied public key '%s' to clipboard\n", name)
+	return nil
+}
+
+// validateKeyName is for creating a key. It also rejects names ending in
+// ".pub": key "foo.pub" would be stored at the path of key "foo"'s public half
+// and overwrite it. Existing keys are looked up with plain validateName so
+// any that predate this rule stay manageable.
+func validateKeyName(name string) error {
+	if err := validateName("key name", name); err != nil {
+		return err
+	}
+	if strings.HasSuffix(strings.ToLower(name), ".pub") {
+		return usageErrorf("invalid key name %q: must not end in .pub", name)
+	}
 	return nil
 }

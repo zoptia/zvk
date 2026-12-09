@@ -58,7 +58,7 @@ func installClaudeSkills(root string, stdout io.Writer) {
 	}
 	refreshZvkClaudeMd(absRoot, stdout)
 
-	if os.Getenv("ZVK_NO_DOCS") != "" || os.Getenv("ZVK_NO_CLAUDE_MD") != "" {
+	if os.Getenv("ZVK_NO_DOCS") != "" || os.Getenv("ZVK_NO_CLAUDE_MD") != "" || isTempRoot(absRoot) {
 		return
 	}
 	skillsDir, err := claudeSkillsDir()
@@ -98,7 +98,8 @@ func writeClaudeSkill(skillsDir string, s claudeSkill) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	return path, writeFileAtomic(path, []byte(s.render()), 0o644)
+	_, err = writeFileIfChanged(path, []byte(s.render()), 0o644)
+	return path, err
 }
 
 func (s claudeSkill) render() string {

@@ -26,6 +26,12 @@ ZVK_ROOT=$(mktemp -d) ZVK_NO_MODIFY_PATH=1 ./zvk zig install nightly
 ZVK_ROOT=$(mktemp -d) ZVK_NO_MODIFY_PATH=1 ./zvk go install latest
 ```
 
+A root under the system temp dir is never linked into `~/.claude` (`isTempRoot`),
+so these smoke tests leave the real Claude Code config alone.
+
+The `install` CI job runs `install.sh` / `install.ps1` end to end against the
+pushed commit on all three OSes; its phase timings show where install time goes.
+
 `ZVK_NO_MINISIGN=1` skips the Ed25519 verification of Zig tarballs (faster
 iteration; never set in production).
 
@@ -140,13 +146,18 @@ real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`
   to share a generated report over HTTP. Binds `0.0.0.0` by default (prints a
   localhost + a LAN URL via `primaryIPv4`); `--local` restricts to loopback.
   Single-file mode (`path` is a file) serves ONLY that file at every path, so
-  siblings stay private; directory mode uses `FileServer`. `--once` exits after
-  the first download. The reverse direction is `-r, --receive <dest>`
+  siblings stay private; directory mode uses `FileServerFS` (see below). `--once`
+  exits after the first complete download of the single file. The reverse direction is `-r, --receive <dest>`
   (`doReceive`): instead of serving, it streams each POST/PUT body to disk —
   `dest` as a single file (overwritten per request), or, when `dest` is/ends a
   directory, one atomic file per request named from the request URL. The name is
-  reduced to a single path component via `path.Base` + a `.`/`..`/separator
-  reject, so a client cannot choose a destination outside `dest`. Bodies are
+  reduced to a single path component via `path.Base` + `validateName`, and names
+  starting with `.` are replaced, so a client can neither write outside `dest`
+  nor create dotfiles (`--receive ~/` + `.bash_profile`). Directory serving goes
+  through `os.Root` (no symlink escapes) and `hiddenDotfilesFS` (no `.git`,
+  `.env`); `--once` is single-file only and counts only complete 200 downloads.
+  There is no total read/write deadline (`newTransferServer`); uploads are cut off
+  after `stallTimeout` without data (`stallReader`). Bodies are
   staged under unpredictable temporary names (`receiveBody`). Directory uploads
   publish with an exclusive hard link, retrying name collisions without overwriting
   existing files; this mode requires a filesystem supporting hard links. Single-file
@@ -172,20 +183,24 @@ real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`
   overwriting files carrying `zvkSkillMarker` (a user's same-named skill is left
   alone), and removes legacy `<root>/{fetch,serve}/CLAUDE.md`. Gated by
   `ZVK_NO_DOCS` / `ZVK_NO_CLAUDE_MD`.
-- `zigdoc.go` — the zig driver's `postInstall` hook (`writeZigDocs`). After a
-  zig install it deterministically stages the raw material an assistant needs to
-  target *that* build instead of stale memory: `REFERENCE.<channel>.md`
-  (version-pinned pointers + grep topic map), `STD_INDEX.md` (column-0 `pub`
-  decls per top-level `lib/std` file — not the ~25k full tree), a local
-  `release-notes.html` snapshot, an `ADAPTATION.prompt.md`, and the zig section
-  of `<root>/CLAUDE.md` (`zigClaudeSection`, see `claudemd.go`). Zig publishes
+- `zigdoc.go` — the zig driver's `postInstall` hook (`writeZigDocs`), also run by
+  `zig use`. It stages what an assistant needs to target *that* build, designed
+  around context cost: `REFERENCE.<channel>.md` (a short search-first guide),
+  `STD_INDEX.md` (one `File.zig: pub decls` line per top-level std file, so grep
+  hits are self-describing), `LANGREF.md` and `release-notes.md` (HTML converted
+  to grep-friendly Markdown by `htmltext.go`), `ADAPTATION.prompt.md` (produces
+  `zig/ADAPTATION.<series>.md`, kept per series so it survives nightly pruning),
+  and the zig section of `<root>/CLAUDE.md` (`zigClaudeSection`), which names
+  version *series* only so it is byte-identical across nightly/patch updates
+  (stable prompt-cache prefix). Generated files go through `writeFileIfChanged`.
+  An existing `release-notes.md` is reused, so `zig use` works offline. Zig publishes
   one release-notes page per minor series, not per patch release (0.17.1 uses
   0.17.0's; 0.15.2 uses 0.15.1's), so `fetchZigReleaseNotes` walks the patch
   number down until a page exists. A dev/nightly
   build has no published `release-notes.html` (the URL 404s), so it skips that
   fetch and points the REFERENCE/ADAPTATION at the master std commit log
   instead. zvk never calls an LLM —
-  it stages inputs + a prompt; the assistant writes `ADAPTATION.md` in-session.
+  it stages inputs + a prompt; the assistant writes `ADAPTATION.<series>.md` in-session.
   All best-effort: failures print advisories, never failing the install. Gated
   by `ZVK_NO_DOCS` / `ZVK_NO_CLAUDE_MD`.
 - `channel.go` — abstract `readActiveVersion` / `setActiveVersion`. POSIX uses
@@ -195,13 +210,27 @@ real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`
   `compress/gzip`, `.tar.xz` via `github.com/ulikunitz/xz`, all stacked on
   `archive/tar`. No subprocess `tar`. Handles regular files, dirs, symlinks,
   hardlinks (with strip-component applied to hardlink targets); other entry
-  types are skipped.
-- `http.go` — shared `http.Client` (5-minute timeout) and `downloadToMemory`.
-  Sets `User-Agent: zvk/<version>` so GitHub returns JSON, not HTML.
+  types are skipped. Zips (all Windows toolchains, 15–25k files) are written by a
+  worker pool after validating every entry, rejecting duplicates and creating all
+  directories: per-file cost on Windows is dominated by antivirus latency, so
+  this is several times faster than a sequential loop. `dirCache` avoids
+  re-walking `os.Root.MkdirAll` per file.
+- `http.go` — shared `http.Client` with per-phase timeouts but no total one
+  (a 100 MB toolchain on a slow link must not be cut off); a body read that
+  stalls for `stallTimeout` fails instead. `downloadWithProgress` shows an
+  in-place progress line on a terminal for toolchain archives. Sets
+  `User-Agent: zvk/<version>` so GitHub returns JSON, not HTML.
+- `htmltext.go` — `htmlToMarkdown`: flattens the Zig language reference and
+  release notes to Markdown (headings as `#` lines, fenced `<pre>`), using
+  `golang.org/x/net/html` (already in the module graph via `fhttp`).
 - `minisign.go` — Ed25519 verification supporting both raw (`Ed`) and
-  BLAKE2b-512 prehashed (`ED`) signatures. Zig nightly uses `ED`.
-- `pathenv.go` — idempotent shell-rc edit for bash/zsh/fish. Searches for
-  `binDir` substring before appending to avoid duplicate writes.
+  BLAKE2b-512 prehashed (`ED`) signatures. Zig nightly uses `ED`. The global
+  signature over the trusted comment is verified and its `file:` field must name
+  the downloaded archive, so a compromised index cannot relabel another signed
+  file (older release, other target).
+- `pathenv.go` — idempotent shell-rc edit for bash/zsh/fish. `pathConfigured`
+  looks for `binDir` as a whole path (not a prefix of `bin-old`) before
+  appending; the write goes through `writeUserFile`.
 - `util.go` — `defaultRoot`, `currentTarget`, `writeFileAtomic` (tmp + rename),
   `replaceSymlink` (temporary symlink + rename), `sha256Hex`, platform predicates, the
   user-facing `zvkVersion` constant, and the `modulePath` install path.
@@ -215,7 +244,9 @@ real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`
    semver key wins; for nightly, `master`; for Go latest, the first `stable`
    release.
 3. Skip download only if required executables and driver-specific payload files exist.
-4. Download tarball → verify sha256 → (Zig only) fetch `.minisig` and verify.
+4. Download tarball → verify sha256 (mandatory: an index entry without a valid
+   digest is refused before downloading) → (Zig only) fetch `.minisig` and verify.
+   A stale `.install-*` staging dir from an interrupted install is swept first.
 5. Extract via `extractArchive` into a private staging directory, confining file
    operations with `os.Root`. Validate required files before publishing the directory.
 6. Preflight channel/bin entries, activate with rollback on write errors, then
@@ -242,7 +273,8 @@ download+extract pipeline).
   process locking (already present transitively). The `fetch` command adds
   `github.com/bogdanfinn/tls-client` (+ its `fhttp`/`utls` forks) — the one
   deliberate exception, since real browser TLS fingerprinting can't be done with
-  stdlib `crypto/tls`. Do not introduce more without a comparably strong reason.
+  stdlib `crypto/tls`. `golang.org/x/net/html` (zig docs) comes from a module
+  that tls-client already pulls in. Do not introduce more without a comparably strong reason.
 - **No subprocess for decompression.** All archive handling is in-process. The
   `exec.Cmd` users are `ssh-add`, `pbcopy`/`wl-copy`/`xclip` (clipboard), the
   installer script invoked by `self-update` (`sh`/`powershell`), and the official
@@ -250,7 +282,9 @@ download+extract pipeline).
   stdin/stdout/stderr.
 - **Atomic file writes.** Use `writeFileAtomic` for any user-visible file
   (binaries, keys, config). It writes to a tmp file in the same dir and
-  renames.
+  renames. For files the user owns (shell rc, `~/.claude/*`) use
+  `writeUserFile`: it also follows symlinks (dotfile managers) and keeps the
+  file's mode. Never `os.WriteFile` a user's file — a crash truncates it.
 - **Symlink replacement.** Use `replaceSymlink` (temporary symlink + rename) — never write
   through an existing symlink.
 - **POSIX/Windows split.** Anything filesystem-shaped (channels, bin entries,

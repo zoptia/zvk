@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -122,7 +123,7 @@ func resolveZigAsset(channel, _ string) (toolAsset, error) {
 			if err != nil {
 				return err
 			}
-			if err := verifyMinisign(tarball, sig, zigMinisignPubkey); err != nil {
+			if err := verifyMinisign(tarball, sig, zigMinisignPubkey, path.Base(tarballURL)); err != nil {
 				return fmt.Errorf("minisign verification failed: %w", err)
 			}
 			fmt.Fprintln(w, "[zvk zig] minisign verified")

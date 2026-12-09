@@ -10,7 +10,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ulikunitz/xz"
 )
@@ -52,6 +55,7 @@ func extractTar(r io.Reader, dest string, strip int) error {
 		return err
 	}
 	defer root.Close()
+	dirs := newDirCache(root)
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -78,8 +82,9 @@ func extractTar(r io.Reader, dest string, strip int) error {
 			if err := root.MkdirAll(target, mode|0o700); err != nil {
 				return err
 			}
+			dirs.made[target] = true
 		case tar.TypeReg:
-			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := dirs.ensure(filepath.Dir(target)); err != nil {
 				return err
 			}
 			if mode == 0 {
@@ -100,15 +105,16 @@ func extractTar(r io.Reader, dest string, strip int) error {
 			if !safeLinkTarget(name, hdr.Linkname) {
 				return fmt.Errorf("unsafe symlink target: %q", hdr.Linkname)
 			}
-			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := dirs.ensure(filepath.Dir(target)); err != nil {
 				return err
 			}
 			_ = root.Remove(target)
+			delete(dirs.made, target)
 			if err := root.Symlink(filepath.FromSlash(hdr.Linkname), target); err != nil {
 				return err
 			}
 		case tar.TypeLink:
-			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := dirs.ensure(filepath.Dir(target)); err != nil {
 				return err
 			}
 			// Hardlink targets are archive-relative, so they need the same
@@ -119,6 +125,7 @@ func extractTar(r io.Reader, dest string, strip int) error {
 			}
 			linkTarget := filepath.FromSlash(linkName)
 			_ = root.Remove(target)
+			delete(dirs.made, target)
 			if err := root.Link(linkTarget, target); err != nil {
 				return err
 			}
@@ -128,6 +135,13 @@ func extractTar(r io.Reader, dest string, strip int) error {
 }
 
 // extractZip extracts a zip archive in pure Go, emulating tar's strip_components.
+//
+// Zips are random-access, so files are written by a pool of workers. On Windows
+// most of the cost of creating a file is fixed per-file latency (notably
+// real-time antivirus scanning on close), and toolchain zips hold 15–25k files,
+// so parallel writes are several times faster than a sequential loop. Every
+// entry is validated, duplicate names are rejected and all directories are
+// created before any file is written, so workers never race on the tree.
 func extractZip(data []byte, dest string, strip int) error {
 	root, err := os.OpenRoot(dest)
 	if err != nil {
@@ -138,8 +152,16 @@ func extractZip(data []byte, dest string, strip int) error {
 	if err != nil {
 		return err
 	}
+
+	type job struct {
+		f      *zip.File
+		target string
+	}
+	var jobs []job
+	seen := make(map[string]bool, len(zr.File))
+	dirs := newDirCache(root)
 	for _, f := range zr.File {
-		name := stripComponents(f.Name, strip)
+		name := strings.TrimSuffix(stripComponents(f.Name, strip), "/")
 		if name == "" {
 			continue
 		}
@@ -148,41 +170,92 @@ func extractZip(data []byte, dest string, strip int) error {
 		}
 		target := filepath.FromSlash(name)
 		if f.FileInfo().IsDir() {
-			if err := root.MkdirAll(target, 0o755); err != nil {
+			if err := dirs.ensure(target); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if seen[name] {
+			return fmt.Errorf("refusing duplicate zip entry: %q", f.Name)
+		}
+		seen[name] = true
+		if err := dirs.ensure(filepath.Dir(target)); err != nil {
 			return err
 		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		mode := f.Mode().Perm()
-		if mode == 0 {
-			mode = 0o644
-		}
-		dst, err := root.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		if _, err := io.Copy(dst, rc); err != nil {
-			rc.Close()
-			dst.Close()
-			return err
-		}
-		rc.Close()
-		if err := dst.Close(); err != nil {
-			return err
-		}
+		jobs = append(jobs, job{f, target})
 	}
+
+	workers := min(max(2*runtime.NumCPU(), 4), 16)
+	var (
+		next     atomic.Int64
+		failed   atomic.Bool
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
+	)
+	for range workers {
+		wg.Go(func() {
+			for !failed.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= len(jobs) {
+					return
+				}
+				if err := writeZipEntry(root, jobs[i].f, jobs[i].target); err != nil {
+					errOnce.Do(func() { firstErr = err })
+					failed.Store(true)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return firstErr
+}
+
+func writeZipEntry(root *os.Root, f *zip.File, target string) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	mode := f.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	dst, err := root.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, rc); err != nil {
+		dst.Close()
+		return fmt.Errorf("%s: %w", f.Name, err)
+	}
+	return dst.Close()
+}
+
+// dirCache creates each directory under root at most once. Archives list many
+// files per directory, and MkdirAll through an os.Root re-walks every path
+// component on each call.
+type dirCache struct {
+	root *os.Root
+	made map[string]bool
+}
+
+func newDirCache(root *os.Root) *dirCache {
+	return &dirCache{root: root, made: map[string]bool{".": true}}
+}
+
+func (c *dirCache) ensure(dir string) error {
+	if c.made[dir] {
+		return nil
+	}
+	if err := c.root.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	c.made[dir] = true
 	return nil
 }
 
-// stripComponents removes the first `n` slash-separated path segments.
 // Archive entries always use forward slashes regardless of platform.
 func stripComponents(name string, n int) string {
 	if n <= 0 {

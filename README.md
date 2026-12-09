@@ -159,23 +159,29 @@ zvk help
 
 Zig has no stability promise — stdlib and the build system are reorganized
 across releases — and an AI assistant's training data lags the current compiler,
-so it tends to write outdated Zig. After installing Zig, zvk deterministically
-lays out the raw material an assistant needs to target *this* build instead of
-stale memory (no LLM is involved — zvk only stages inputs):
+so it tends to write outdated Zig. After installing or switching Zig, zvk
+lays out what an assistant needs to target *this* build instead of stale memory
+(no LLM is involved — zvk only stages inputs). It is designed around context
+cost: only a few lines are always loaded, and everything else is searched on
+demand.
 
-- `zig/REFERENCE.<channel>.md` — version-pinned pointers (local `langref.html`,
-  stdlib root) + a grep "topic map" (I/O, fs, http, Build, crypto…).
-- `zig/versions/<ver>/STD_INDEX.md` — a lightweight "which file exports what"
-  index (column-0 `pub` decls of each top-level `lib/std` file).
-- `zig/versions/<ver>/release-notes.html` — the official breaking-change list,
-  snapshotted locally.
-- `zig/versions/<ver>/ADAPTATION.prompt.md` — a prompt you hand to Claude; it
-  reads the notes + index and writes an `ADAPTATION.md` cheat sheet of "what my
-  memory gets wrong about this version".
-- `~/.zvk/CLAUDE.md` — a few lines (installed versions, when to use `zig` vs
-  `zig-nightly` by a project's `minimum_zig_version`, where the reference is),
-  idempotently `@import`ed into `~/.claude/CLAUDE.md` so Claude Code loads it
-  automatically. It is kept short on purpose: it is in every session's context.
+- `~/.zvk/CLAUDE.md` — always loaded (`@import`ed into `~/.claude/CLAUDE.md`):
+  which command is which Zig series, when to use `zig-nightly`, and where the
+  reference is. It names series ("0.17", "0.18-dev"), not exact builds, so daily
+  nightly updates leave it unchanged and Claude Code's prompt cache keeps hitting.
+- `zig/REFERENCE.<channel>.md` — a short search-first guide for that build:
+  where the std source, index, language reference and release notes are, and
+  how to grep them instead of reading them whole.
+- `zig/versions/<ver>/STD_INDEX.md` — one `File.zig: pub decls` line per
+  top-level `lib/std` file, so a grep hit says where a symbol lives.
+- `zig/versions/<ver>/LANGREF.md`, `release-notes.md` — the language reference
+  and the official breaking-change list, converted from HTML to Markdown
+  (~450 KB and ~90 KB instead of ~1 MB and ~200 KB) so `grep '^#'` gives an
+  outline and one section can be read at a time.
+- `zig/ADAPTATION.<series>.md` — a cheat sheet of "what my memory gets wrong
+  about this version", written by Claude once per series by following
+  `zig/versions/<ver>/ADAPTATION.prompt.md`. Later sessions read it instead of
+  the sources; it survives nightly updates.
 
 `zvk self-install` also installs Claude Code skills for the situational
 commands: `~/.claude/skills/zvk-fetch/` and `~/.claude/skills/zvk-serve/`. Unlike
@@ -303,9 +309,17 @@ including concurrent requests. Publishing uses hard links and requires a filesys
 that supports them. Single-file uploads intentionally replace the destination only
 after the complete body has been received. Interrupted and oversized uploads leave
 no partial destination. The upload limit defaults to 1 GiB; `--max-bytes 0` disables
-it. Request reads and response writes have a five-minute timeout. In receive mode,
+it. There is no total transfer deadline (a large upload over a slow link can take
+long), but an upload that stops sending for 60 seconds is cut off. Upload names
+starting with `.` are replaced by a generated name, so a client cannot create
+dotfiles such as `.bash_profile`. In receive mode,
 `--once` admits one upload at a time, permits retry after failure, and exits after
 the first successful save and response shutdown. Other methods return HTTP 405.
+
+When serving a directory, dotfiles and dot-directories (`.git`, `.env`, `.ssh`)
+are neither served nor listed, and symlinks pointing outside the directory are
+not followed. `--once` applies to a single file only (it exits after the first
+complete download; range requests don't count).
 
 ### Checks
 

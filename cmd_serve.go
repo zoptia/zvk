@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -122,6 +123,9 @@ func parseServeArgs(args []string) (opts serveOptions, showHelp bool, err error)
 				return
 			}
 			n, perr := parsePositiveInt(v)
+			if perr == nil && n > 65535 {
+				perr = fmt.Errorf("not a TCP port (0-65535)")
+			}
 			if perr != nil {
 				err = usageErrorf("serve: --port %q: %v", v, perr)
 				return
@@ -187,6 +191,11 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 		serveDir = filepath.Dir(target)
 		indexFile = filepath.Base(target)
 	}
+	if indexFile == "" && opts.once {
+		// One page is many requests (HTML, CSS, images), so "the first
+		// transfer" would stop the server before the page finished loading.
+		return usageErrorf("serve: --once needs a single file, not a directory")
+	}
 	absDir, err := filepath.Abs(serveDir)
 	if err != nil {
 		return err
@@ -213,13 +222,21 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 			http.ServeFile(w, r, full)
 		})
 	} else {
-		handler = http.FileServer(http.Dir(absDir))
+		// os.Root confines the tree: a symlink pointing outside it is not
+		// followed. Dotfiles (.git, .env, .ssh…) are neither served nor listed.
+		dirRoot, err := os.OpenRoot(absDir)
+		if err != nil {
+			return err
+		}
+		defer dirRoot.Close()
+		handler = http.FileServerFS(hiddenDotfilesFS{dirRoot.FS()})
 	}
 
-	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 5 * time.Minute, WriteTimeout: 5 * time.Minute, IdleTimeout: time.Minute}
+	srv := newTransferServer()
 	stop, stopped := serverStop(srv)
 
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w = stallWriter{w, http.NewResponseController(w)}
 		if !opts.quiet {
 			fmt.Fprintf(os.Stderr, "[zvk serve] %s %s %s\n", r.RemoteAddr, r.Method, r.URL.Path)
 		}
@@ -229,7 +246,7 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 		}
 		result := &transferResponse{ResponseWriter: w}
 		handler.ServeHTTP(result, r)
-		if r.Method == http.MethodGet && result.successful() {
+		if r.Method == http.MethodGet && result.complete() {
 			stop()
 		}
 	})
@@ -286,7 +303,7 @@ func doReceive(opts serveOptions, stdout io.Writer) error {
 	}
 	printReceiveURLs(stdout, host, port, absDest, dirMode)
 
-	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 5 * time.Minute, WriteTimeout: 5 * time.Minute, IdleTimeout: time.Minute}
+	srv := newTransferServer()
 	stop, stopped := serverStop(srv)
 
 	srv.Handler = newReceiveHandler(opts, absDest, dirMode, stop)
@@ -332,11 +349,12 @@ func newReceiveHandler(opts serveOptions, dest string, dirMode bool, stop func()
 		if !opts.quiet {
 			fmt.Fprintf(os.Stderr, "[zvk serve] %s %s %s\n", r.RemoteAddr, r.Method, r.URL.Path)
 		}
-		body := r.Body
+		var limited io.ReadCloser = r.Body
 		if opts.maxBytes > 0 {
-			body = http.MaxBytesReader(w, r.Body, opts.maxBytes)
+			limited = http.MaxBytesReader(w, r.Body, opts.maxBytes)
 		}
-		defer body.Close()
+		defer limited.Close()
+		body := stallReader{limited, http.NewResponseController(w)}
 		target, written, err := receiveBody(dest, dirMode, r.URL.Path, n, body)
 		if err != nil {
 			var limit *http.MaxBytesError
@@ -384,7 +402,9 @@ func receiveBody(dest string, dirMode bool, urlPath string, seq int, body io.Rea
 		return dest, n, os.Rename(tmp, dest)
 	}
 	base := path.Base(urlPath)
-	if validateName("upload name", base) != nil || strings.HasPrefix(base, ".zvk-upload-") {
+	// No dotfile names: in a home directory, a new .bash_profile or .ssh-like
+	// file would hand a LAN client code execution or access.
+	if validateName("upload name", base) != nil || strings.HasPrefix(base, ".") {
 		base = fmt.Sprintf("body-%03d", seq)
 	}
 	ext := filepath.Ext(base)
@@ -502,4 +522,79 @@ func (w *transferResponse) Write(p []byte) (int, error) {
 }
 func (w *transferResponse) successful() bool {
 	return (w.status == http.StatusOK || w.status == http.StatusPartialContent) && w.writeError == nil
+}
+
+// complete reports a whole-file download: a 206 is one range of it (PDF and
+// video viewers fetch in ranges), so it does not end a --once session.
+func (w *transferResponse) complete() bool {
+	return w.status == http.StatusOK && w.writeError == nil
+}
+
+// newTransferServer has no total read/write deadline: a 1 GiB upload or
+// download over a slow link legitimately takes longer than any fixed budget.
+// Headers must still arrive promptly, idle keep-alive connections are reaped,
+// and each request body read is guarded by stallReader.
+func newTransferServer() *http.Server {
+	return &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+}
+
+// stallReader extends the connection's read deadline on every read, so a
+// client that stops sending mid-upload is cut off after stallTimeout instead
+// of holding the server forever.
+type stallReader struct {
+	r  io.Reader
+	rc *http.ResponseController
+}
+
+func (s stallReader) Read(p []byte) (int, error) {
+	s.rc.SetReadDeadline(time.Now().Add(stallTimeout))
+	return s.r.Read(p)
+}
+
+// stallWriter extends the connection's write deadline on every write, so a
+// client that stops reading mid-download is dropped after stallTimeout instead
+// of holding a connection (and a --once server) forever.
+type stallWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (s stallWriter) Write(p []byte) (int, error) {
+	s.rc.SetWriteDeadline(time.Now().Add(stallTimeout))
+	return s.ResponseWriter.Write(p)
+}
+
+func (s stallWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// hiddenDotfilesFS hides every path with a dot-prefixed segment and filters
+// such entries out of directory listings.
+type hiddenDotfilesFS struct{ fsys fs.FS }
+
+func (h hiddenDotfilesFS) Open(name string) (fs.File, error) {
+	for _, seg := range strings.Split(name, "/") {
+		if strings.HasPrefix(seg, ".") && seg != "." {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+		}
+	}
+	f, err := h.fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := f.(fs.ReadDirFile); ok {
+		return hiddenDotfilesDir{d}, nil
+	}
+	return f, nil
+}
+
+type hiddenDotfilesDir struct{ fs.ReadDirFile }
+
+func (d hiddenDotfilesDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	entries, err := d.ReadDirFile.ReadDir(n)
+	kept := entries[:0]
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".") {
+			kept = append(kept, e)
+		}
+	}
+	return kept, err
 }

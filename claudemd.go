@@ -66,18 +66,18 @@ func refreshZvkClaudeMd(root string, stdout io.Writer) {
 		if err := os.Remove(aggPath); err != nil && !os.IsNotExist(err) {
 			fmt.Fprintf(stdout, "[zvk] note: could not remove %s: %v\n", aggPath, err)
 		}
-		if os.Getenv("ZVK_NO_CLAUDE_MD") == "" {
+		if os.Getenv("ZVK_NO_CLAUDE_MD") == "" && !isTempRoot(absRoot) {
 			if err := syncAggregateImport(absRoot, aggPath, false); err != nil {
 				fmt.Fprintf(stdout, "[zvk] note: could not update ~/.claude/CLAUDE.md: %v\n", err)
 			}
 		}
 		return
 	}
-	if err := writeFileAtomic(aggPath, []byte(b.String()), 0o644); err != nil {
+	if _, err := writeFileIfChanged(aggPath, []byte(b.String()), 0o644); err != nil {
 		fmt.Fprintf(stdout, "[zvk] note: could not write %s: %v\n", aggPath, err)
 		return
 	}
-	if os.Getenv("ZVK_NO_CLAUDE_MD") != "" {
+	if os.Getenv("ZVK_NO_CLAUDE_MD") != "" || isTempRoot(absRoot) {
 		return
 	}
 	if err := syncAggregateImport(absRoot, aggPath, true); err != nil {
@@ -107,19 +107,40 @@ func syncAggregateImport(root, aggPath string, add bool) error {
 	importLine := "@" + aggPath
 	rootPrefix := "@" + root + string(filepath.Separator)
 
+	ours := func(t string) bool {
+		// The aggregate itself, or a legacy per-feature import under <root>.
+		return t == importLine || strings.HasPrefix(t, rootPrefix) && strings.HasSuffix(t, "CLAUDE.md")
+	}
+	// Only a vanished *temporary* root is pruned: a missing target elsewhere
+	// may be another machine's install in a synced ~/.claude, or an unmounted
+	// drive, and must be left alone.
+	dangling := func(t string) bool {
+		return strings.HasPrefix(t, "@") && strings.HasSuffix(t, "CLAUDE.md") &&
+			!fileExists(t[1:]) && isTempRoot(filepath.Dir(t[1:]))
+	}
+	lines := strings.Split(string(existing), "\n")
 	var kept []string
-	for _, ln := range strings.Split(string(existing), "\n") {
-		t := strings.TrimSpace(ln)
-		switch {
-		case t == "# Added by zvk":
-			continue
-		case t == importLine:
-			continue
-		case strings.HasPrefix(t, rootPrefix) && strings.HasSuffix(t, "CLAUDE.md"):
-			// Legacy per-feature import (@<root>/<feature>/CLAUDE.md).
+	for i := 0; i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "# Added by zvk" && i+1 < len(lines) {
+			// A zvk block from another root (e.g. a deleted temporary
+			// ZVK_ROOT) is dropped once its target is gone, header included;
+			// a live one is kept whole.
+			if next := strings.TrimSpace(lines[i+1]); ours(next) || dangling(next) {
+				if n := len(kept); n > 0 && strings.TrimSpace(kept[n-1]) == "" {
+					kept = kept[:n-1] // the blank line that separated the block
+				}
+				i++
+				continue
+			}
+			kept = append(kept, lines[i], lines[i+1])
+			i++
 			continue
 		}
-		kept = append(kept, ln)
+		if t == "# Added by zvk" || ours(t) {
+			continue
+		}
+		kept = append(kept, lines[i])
 	}
 	for len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) == "" {
 		kept = kept[:len(kept)-1]
@@ -136,8 +157,25 @@ func syncAggregateImport(root, aggPath string, add bool) error {
 		return nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(globalPath), 0o755); err != nil {
-		return err
+	return writeUserFile(globalPath, []byte(buf), 0o644)
+}
+
+// isTempRoot reports whether root lives under the system temp directory, as
+// a `ZVK_ROOT=$(mktemp -d)` smoke test does. Such a root is never linked into
+// the user's ~/.claude: it would leave a dangling import once deleted.
+func isTempRoot(root string) bool {
+	// The default root is never temporary, even if TMPDIR is $HOME or "/".
+	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(root) == filepath.Join(home, ".zvk") {
+		return false
 	}
-	return os.WriteFile(globalPath, []byte(buf), 0o644)
+	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		tmp = os.TempDir()
+	}
+	r, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		r = root
+	}
+	rel, err := filepath.Rel(tmp, r)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

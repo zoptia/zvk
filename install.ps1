@@ -28,6 +28,39 @@ if (-not $env:GOPROXY) { $env:GOPROXY = 'https://proxy.golang.org,direct' }
 $GoSite   = if ($env:ZVK_GO_SITE)   { $env:ZVK_GO_SITE.TrimEnd('/') }   else { 'https://go.dev' }
 $GoMirror = if ($env:ZVK_GO_MIRROR) { $env:ZVK_GO_MIRROR.TrimEnd('/') } else { '' }
 
+# Phase timing: printed so a slow install shows where the time went.
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+function Write-Phase($msg) { Write-Host ("[zvk] {0} ({1:n0}s)" -f $msg, $clock.Elapsed.TotalSeconds) }
+
+# Invoke-Native runs a native command and fails on a non-zero exit code. Native
+# programs log progress to stderr (curl's bar, "go: downloading ..."); with
+# $ErrorActionPreference = 'Stop', Windows PowerShell 5.1 can turn those lines
+# into terminating errors when output is redirected (CI, log capture), so the
+# preference is relaxed for the call and the exit code decides instead.
+# Arguments are an explicit string array (not $args), so "--flag" values are
+# never parsed as PowerShell parameter names on the way through.
+function Invoke-Native([string]$Exe, [string[]]$Argv) {
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Exe @Argv } finally { $ErrorActionPreference = $saved }
+    if ($LASTEXITCODE -ne 0) { throw "[zvk] $(Split-Path -Leaf $Exe) $($Argv -join ' ') failed (exit $LASTEXITCODE)" }
+}
+
+# Download-File prefers the curl.exe bundled with Windows 10 1803+ (a native
+# client with a progress bar and retries), falling back to Invoke-WebRequest.
+function Download-File($url, $out) {
+    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($curl) {
+        try {
+            Invoke-Native $curl.Source @('--fail', '--location', '--retry', '3', '--progress-bar', '--output', $out, $url)
+            return
+        } catch {
+            Write-Host "$_; retrying with Invoke-WebRequest"
+        }
+    }
+    Invoke-WebRequest $url -OutFile $out
+}
+
 $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
     'ARM64' { 'arm64' }
     'AMD64' { 'amd64' }
@@ -68,7 +101,7 @@ if (Test-GoOk $godir) {
     $zip = Join-Path $env:TEMP "$gover.windows-$arch.zip"
     $goarchive = "$gover.windows-$arch.zip"
     if (-not $GoMirror) {
-        Invoke-WebRequest "$GoSite/dl/$goarchive" -OutFile $zip
+        Download-File "$GoSite/dl/$goarchive" $zip
     } else {
         # A third-party mirror is not trusted: check the archive against the
         # sha256 in the official index before extracting.
@@ -77,7 +110,7 @@ if (Test-GoOk $godir) {
             Select-Object -First 1 -ExpandProperty sha256
         if (-not $want) { throw "[zvk] no sha256 for $goarchive in $GoSite index; aborting" }
         Write-Host "[zvk] downloading $goarchive from $GoMirror"
-        Invoke-WebRequest "$GoMirror/$goarchive" -OutFile $zip
+        Download-File "$GoMirror/$goarchive" $zip
         $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
         if ($got -ne $want) {
             Remove-Item $zip
@@ -97,6 +130,7 @@ if (Test-GoOk $godir) {
     }
     Move-Item $staged $godir
     Remove-Item -Recurse -Force $extract
+    Write-Phase "managed Go $gover ready"
 }
 $goexe = Join-Path $godir 'bin\go.exe'
 
@@ -122,13 +156,17 @@ if ($modcache -and (Test-Path $modverDir)) {
 Write-Host "[zvk] go install $Module@$Version"
 $env:GOTOOLCHAIN = 'local'
 $env:GOBIN = $bin
-& $goexe install "$Module@$Version"
+# -s -w drops the symbol table and DWARF: a faster link and a ~30% smaller
+# binary. Panics still print function names (pclntab is kept).
+Invoke-Native $goexe @('install', '-ldflags=-s -w', "$Module@$Version")
+Write-Phase "zvk built"
 
 # Wire up PATH, promote the just-extracted Go to the `stable` channel, then pull
 # Zig. `go use` is a purely local re-link (no index fetch, no download): it pins
 # stable at exactly the version that built zvk, rather than re-resolving
 # "latest" — which could have moved on and pulled a different Go.
 $zvk = Join-Path $bin 'zvk.exe'
-& $zvk self-install
-& $zvk go use $gover
-& $zvk zig install
+Invoke-Native $zvk @('self-install')
+Invoke-Native $zvk @('go', 'use', $gover)
+Invoke-Native $zvk @('zig', 'install')
+Write-Phase "done"
