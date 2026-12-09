@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // toolDirs is the `<root>/<name>/{channels,versions}/...` layout shared by every
@@ -93,10 +94,58 @@ func setActiveVersion(channelsDir, channel, version string) error {
 	return replaceSymlink(target, link)
 }
 
-// writeWindowsShim writes a `.cmd` wrapper at `linkPath` that exec's `exePath`
-// with all forwarded args. Used on Windows where unprivileged users can't make
-// symlinks, so `bin/<cmd>.cmd` redirects to the channel's actual binary.
-func writeWindowsShim(linkPath, exePath string) error {
-	wrapper := fmt.Sprintf("@\"%s\" %%*\r\n", exePath)
-	return writeFileAtomic(linkPath, []byte(wrapper), 0o644)
+// shimLauncherName is the launcher the installer builds into bin/ on Windows
+// (cmd/zvk-shim); zvk copies it to bin/<tool>.exe.
+const shimLauncherName = "zvk-shim.exe"
+
+// windowsBinFiles lists every file a Windows bin entry may consist of: the
+// launcher copy, its .shim target file, and the legacy .cmd wrapper.
+func windowsBinFiles(bd, link string) []string {
+	base := filepath.Join(bd, link)
+	return []string{base + ".exe", base + ".shim", base + ".cmd"}
+}
+
+// writeWindowsBin points bin/<link> at argv (an executable and the arguments
+// to put before the user's). Unprivileged Windows users can't create symlinks,
+// so the entry is a copy of the zvk-shim launcher plus a <link>.shim file
+// naming the target; switching versions rewrites only the .shim file, never a
+// possibly running .exe, and the .exe is rewritten only when the launcher
+// itself changed (and left as is if that fails because it is running). Without a launcher (zvk installed by plain `go install`) an
+// existing entry is retargeted, or a .cmd wrapper is written as a fallback.
+func writeWindowsBin(bd, link string, launcher []byte, argv []string) error {
+	files := windowsBinFiles(bd, link)
+	exe, shim, cmd := files[0], files[1], files[2]
+	if launcher == nil && !fileExists(exe) {
+		return writeFileAtomic(cmd, cmdWrapper(argv), 0o644)
+	}
+	if launcher != nil {
+		// Windows cannot replace a running executable. An existing (older)
+		// launcher reads the same .shim format, so it is kept until next time.
+		if _, err := writeFileIfChanged(exe, launcher, 0o755); err != nil && !fileExists(exe) {
+			return err
+		}
+	}
+	if err := writeFileAtomic(shim, shimFile(argv), 0o644); err != nil {
+		return err
+	}
+	if err := os.Remove(cmd); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// shimFile is the .shim format cmd/zvk-shim reads: one argv element per line.
+func shimFile(argv []string) []byte {
+	return []byte(strings.Join(argv, "\r\n") + "\r\n")
+}
+
+// cmdWrapper is the fallback .cmd entry: argv quoted, the user's args appended.
+func cmdWrapper(argv []string) []byte {
+	var b strings.Builder
+	b.WriteString("@")
+	for _, a := range argv {
+		fmt.Fprintf(&b, "\"%s\" ", a)
+	}
+	b.WriteString("%*\r\n")
+	return []byte(b.String())
 }

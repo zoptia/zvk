@@ -42,6 +42,12 @@ The installer puts the `zvk` binary into `~/.zvk/bin/`, adds that directory to
 PATH, promotes the freshly downloaded Go to the `stable` channel, and runs `zvk
 zig install` to pull the latest stable Zig.
 
+On Windows, commands in `bin\` (`go.exe`, `zig.exe`, `npm.exe`, …) are a small
+launcher built alongside zvk, each with a `.shim` file naming the real
+executable — real executables, so tools that start them without a shell (Node's
+`spawn`) work, and Ctrl-C does not ask "Terminate batch job?". Re-run the
+installer (or `zvk self-update`) to convert the `.cmd` entries of older installs.
+
 ### Mainland China
 
 Set `ZVK_MIRROR=cn` and fetch the installer from jsDelivr:
@@ -326,7 +332,7 @@ process exits, including crashes. Downloads are extracted into private staging
 directories and required files are checked before publishing a version. Failed
 extraction leaves existing installations and channel mappings unchanged. Channel
 and command-entry updates are preflighted and rolled back on write errors.
-Windows updates multiple shim files, so the group is not crash-atomic.
+Windows updates multiple command-entry files, so the group is not crash-atomic.
 
 Archive operations are confined to the extraction directory, including symlink
 traversal. Version and SSH key names must be portable single path components.

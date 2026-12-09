@@ -53,8 +53,11 @@ var nodeTC = &toolchain{
 		if isWindows() {
 			return []binSpec{
 				{link: "node", exe: func() string { return "node.exe" }},
-				{link: "npm", exe: func() string { return "npm.cmd" }},
-				{link: "npx", exe: func() string { return "npx.cmd" }},
+				// Run node on npm's CLI scripts directly rather than through
+				// npm.cmd/npx.cmd, as POSIX bin/npm (a symlink to npm-cli.js)
+				// does: no batch file in between (see cmd/zvk-shim).
+				{link: "npm", exe: nodeExeRel, script: filepath.Join("node_modules", "npm", "bin", "npm-cli.js")},
+				{link: "npx", exe: nodeExeRel, script: filepath.Join("node_modules", "npm", "bin", "npx-cli.js")},
 			}
 		}
 		return []binSpec{

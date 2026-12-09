@@ -170,7 +170,9 @@ $env:GOTOOLCHAIN = 'local'
 $env:GOBIN = $bin
 # -s -w drops the symbol table and DWARF: a faster link and a ~30% smaller
 # binary. Panics still print function names (pclntab is kept).
-Invoke-Native $goexe @('install', '-ldflags=-s -w', "$Module@$Version")
+# zvk-shim (same module, same version, stdlib + x/sys) is the launcher zvk
+# copies to bin\<tool>.exe; without it zvk falls back to .cmd wrappers.
+Invoke-Native $goexe @('install', '-ldflags=-s -w', "$Module@$Version", "$Module/cmd/zvk-shim@$Version")
 Write-Phase "zvk built"
 
 # Wire up PATH, promote the just-extracted Go to the `stable` channel, then pull

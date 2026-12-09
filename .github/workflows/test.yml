@@ -68,10 +68,26 @@ jobs:
           $env:ZVK_ROOT = Join-Path $env:RUNNER_TEMP 'zvk'
           .\install.ps1
           & "$env:ZVK_ROOT\bin\zvk.exe" version
-          & "$env:ZVK_ROOT\bin\zig.cmd" version
-          & "$env:ZVK_ROOT\bin\go.cmd" version
+          $bin = Join-Path $env:ZVK_ROOT 'bin'
+          function Check([string]$what) { if ($LASTEXITCODE -ne 0) { throw "$what failed ($LASTEXITCODE)" } }
+          & "$bin\zig.exe" version; Check 'zig.exe'
+          & "$bin\go.exe" version; Check 'go.exe'
+          # An install from before the zvk-shim launcher has .cmd wrappers;
+          # self-install must migrate them.
+          Remove-Item "$bin\go.exe", "$bin\go.shim"
+          Set-Content "$bin\go.cmd" '@echo legacy'
+          & "$bin\zvk.exe" self-install; Check 'self-install'
+          if ((Test-Path "$bin\go.cmd") -or -not (Test-Path "$bin\go.exe")) { throw 'go.cmd not migrated' }
+          & "$bin\go.exe" version; Check 'migrated go.exe'
           # zvk fetch logs the one-time build to stderr; under 'Stop', Windows
           # PowerShell would turn those lines into terminating errors.
           $ErrorActionPreference = 'Continue'
           & "$env:ZVK_ROOT\bin\zvk.exe" fetch -s -f -o "$env:RUNNER_TEMP\page.html" https://example.com
           if ($LASTEXITCODE -ne 0 -or (Get-Item "$env:RUNNER_TEMP\page.html").Length -eq 0) { exit 1 }
+          # npm/npx were .cmd wrappers, which Node's spawn cannot start
+          # without a shell; through the launcher they are real executables.
+          & "$bin\zvk.exe" node install; Check 'node install'
+          $env:Path = "$bin;$env:Path"
+          node -e "const r = require('child_process').spawnSync('npx', ['--version'], {stdio: 'inherit'}); process.exit(r.status ?? 1)"; Check 'spawn npx'
+          npm --version; Check 'npm'
+

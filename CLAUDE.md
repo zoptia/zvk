@@ -95,8 +95,18 @@ lives under `~/.zvk/` (override with `ZVK_ROOT`).
 Switching versions is just `replaceSymlink` on a single channel link — the
 `bin/` entry is unchanged, the user's PATH is untouched. On Windows, where
 unprivileged users cannot create symlinks, channels are recorded as
-`channels/<ch>.txt` files and `bin/` entries are `.cmd` shims that exec the
-real binary by absolute path (see `channel.go` and `toolchain.go`'s `installBin`).
+`channels/<ch>.txt` files and each `bin/<tool>.exe` is a copy of the
+`zvk-shim` launcher (`cmd/zvk-shim`, built by `install.ps1` alongside zvk) with
+a `bin/<tool>.shim` naming the real executable by absolute path (plus leading
+args: npm/npx run `node.exe` on npm's CLI scripts, not the `.cmd` files).
+Retargeting rewrites only the `.shim`, never a possibly running `.exe`. A real
+exe, unlike the `.cmd` wrappers zvk used before, starts from Node's `spawn` /
+Go's `exec` without a shell and has no "Terminate batch job?" prompt; the
+launcher forwards the raw command line, ignores Ctrl-C (the child handles it)
+and ties the child to a kill-on-close job. Without `bin/zvk-shim.exe` (zvk
+built by plain `go install`) zvk falls back to `.cmd` wrappers; `self-install`
+re-points every active channel, migrating old installs (see `channel.go`'s
+`writeWindowsBin` and `toolchain.go`'s `installBin`).
 
 ### Module map
 

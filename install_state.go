@@ -29,6 +29,9 @@ func (tc *toolchain) complete(dir, channel string) bool {
 		if !fileExists(filepath.Join(dir, spec.exe())) {
 			return false
 		}
+		if spec.script != "" && !fileExists(filepath.Join(dir, spec.script)) {
+			return false
+		}
 	}
 	return true
 }
@@ -140,7 +143,11 @@ func (tc *toolchain) activate(root, channel, version string) (err error) {
 	}
 	paths := []string{channelPath}
 	for _, spec := range tc.bins(channel) {
-		paths = append(paths, filepath.Join(binDir(root), binEntryName(spec.link)))
+		if isWindows() {
+			paths = append(paths, windowsBinFiles(binDir(root), spec.link)...)
+		} else {
+			paths = append(paths, filepath.Join(binDir(root), spec.link))
+		}
 	}
 	var snapshots []entrySnapshot
 	for _, path := range paths {

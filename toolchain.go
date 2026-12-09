@@ -126,8 +126,11 @@ func fetchAsset(asset toolAsset, tag string, stdout io.Writer) ([]byte, error) {
 // dir, including any platform-specific suffix/layout (e.g. node.exe sits at the
 // archive root on Windows but under bin/ on POSIX).
 type binSpec struct {
-	link string        // bin/ entry base name (POSIX); ".cmd" appended on Windows
+	link string        // bin/ entry base name (POSIX); ".exe" appended on Windows
 	exe  func() string // executable path relative to a version dir
+	// script, when set, is a file relative to the version dir passed to exe
+	// as its first argument (Windows npm/npx run node on their CLI script).
+	script string
 }
 
 // ----------------------------------------------------------------------------
@@ -167,12 +170,24 @@ func (tc *toolchain) normalize(raw string) string {
 	return tc.normalizeVersion(raw)
 }
 
-// binEntryName is the on-disk bin/ filename for a link base (`.cmd` on Windows).
+// binEntryName is the on-disk bin/ filename for a link base: the launcher
+// `.exe` on Windows (see windowsBinFiles for the files behind it).
 func binEntryName(link string) string {
 	if isWindows() {
-		return link + ".cmd"
+		return link + ".exe"
 	}
 	return link
+}
+
+// binEntryOnDisk is binEntryName, except that it names a Windows entry still
+// on the legacy .cmd wrapper as such.
+func binEntryOnDisk(root, link string) string {
+	name := binEntryName(link)
+	if isWindows() && !fileExists(filepath.Join(binDir(root), name)) &&
+		fileExists(filepath.Join(binDir(root), link+".cmd")) {
+		return link + ".cmd"
+	}
+	return name
 }
 
 // primaryBin is the bin used to report a channel's command/path in status/which.
@@ -498,7 +513,7 @@ func toolchainWhich(tc *toolchain, channel string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "%s: (not installed)\n", channel)
 		return nil
 	}
-	bp := filepath.Join(binDir(root), binEntryName(tc.primaryBin(channel).link))
+	bp := filepath.Join(binDir(root), binEntryOnDisk(root, tc.primaryBin(channel).link))
 	fmt.Fprintf(stdout, "%s: %s\n  %s\n", channel, ver, bp)
 	return nil
 }
@@ -523,16 +538,24 @@ func (tc *toolchain) installBin(root, channel string) error {
 			return fmt.Errorf("%s channel %q is not set", tc.name, channel)
 		}
 	}
+	var launcher []byte
+	if isWindows() {
+		launcher, _ = os.ReadFile(filepath.Join(bd, shimLauncherName))
+	}
 	for _, spec := range tc.bins(channel) {
-		linkPath := filepath.Join(bd, binEntryName(spec.link))
 		if isWindows() {
-			exeAbs := filepath.Join(tc.dirs.versionDir(root, active), spec.exe())
-			if err := writeWindowsShim(linkPath, exeAbs); err != nil {
+			vd := tc.dirs.versionDir(root, active)
+			argv := []string{filepath.Join(vd, spec.exe())}
+			if spec.script != "" {
+				argv = append(argv, filepath.Join(vd, spec.script))
+			}
+			if err := writeWindowsBin(bd, spec.link, launcher, argv); err != nil {
 				return err
 			}
 			continue
 		}
 		// bin/<link> -> ../<name>/channels/<ch>/<exe>
+		linkPath := filepath.Join(bd, spec.link)
 		target := filepath.Join("..", tc.name, "channels", channel, spec.exe())
 		if err := replaceSymlink(target, linkPath); err != nil {
 			return err
@@ -579,7 +602,7 @@ func collectToolStatus(tc *toolchain) (*toolStatus, error) {
 		if ver == "" {
 			continue
 		}
-		cmd := binEntryName(tc.primaryBin(ch).link)
+		cmd := binEntryOnDisk(root, tc.primaryBin(ch).link)
 		s.Channels[ch] = &toolChannelEntry{
 			Version:    ver,
 			BinCommand: cmd,

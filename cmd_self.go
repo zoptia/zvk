@@ -76,6 +76,9 @@ func runSelfInstall(stdout io.Writer) error {
 	if err := setupPath(bd, stdout); err != nil {
 		return err
 	}
+	if isWindows() {
+		refreshWindowsBins(root, stdout)
+	}
 
 	// Apply zvk's Claude Code defaults when Claude Code is present. Checked
 	// before the skills are written, since those create ~/.claude themselves.
@@ -87,6 +90,42 @@ func runSelfInstall(stdout io.Writer) error {
 	installClaudeSkills(root, stdout)
 
 	fmt.Fprintln(stdout, "[zvk] done")
+	return nil
+}
+
+// refreshWindowsBins re-points the bin entries of every active channel, so a
+// new zvk-shim launcher (or the first one, replacing the .cmd wrappers older
+// zvk versions wrote) also reaches toolchains the installer does not reinstall.
+// Best-effort: a failure prints a warning and leaves that entry as it was.
+func refreshWindowsBins(root string, stdout io.Writer) {
+	for _, tc := range []*toolchain{zigTC, goTC, nodeTC} {
+		if err := tc.refreshBins(root); err != nil {
+			fmt.Fprintf(stdout, "[zvk] warning: %s bin entries not refreshed: %v\n", tc.name, err)
+		}
+	}
+}
+
+func (tc *toolchain) refreshBins(root string) error {
+	if !pathExists(tc.dirs.channelsDir(root)) {
+		return nil
+	}
+	lock, err := lockToolchain(root, tc.name)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	for _, ch := range tc.channelNames() {
+		ver, err := tc.dirs.readActive(root, ch)
+		if err != nil {
+			return err
+		}
+		if ver == "" || !tc.complete(tc.dirs.versionDir(root, ver), ch) {
+			continue
+		}
+		if err := tc.activate(root, ch, ver); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
