@@ -209,7 +209,7 @@ func TestDanglingZvkImportsRemoved(t *testing.T) {
 	other := t.TempDir() // a live zvk install elsewhere
 	putFile(t, filepath.Join(other, "CLAUDE.md"), "x\n")
 	goneTemp := filepath.Join(os.TempDir(), "tmp.123", "CLAUDE.md") // a deleted smoke-test root
-	otherMachine := "/Users/someone/.zvk/CLAUDE.md"                        // synced ~/.claude from a Mac
+	otherMachine := "/Users/someone/.zvk/CLAUDE.md"                 // synced ~/.claude from a Mac
 	global := filepath.Join(home, ".claude", "CLAUDE.md")
 	putFile(t, global, "# Mine\n\n# Added by zvk\n@"+goneTemp+
 		"\n\n# Added by zvk\n@"+otherMachine+
