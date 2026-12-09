@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base32"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,6 +40,11 @@ import (
 // or, when dest is a directory, one file per request named from the request URL
 // (sanitized to a single path component, so a client can't write outside dest).
 //
+// Every URL starts with a random access token (/<token>/report.html), and a
+// request without it gets a 404: the port is reachable from the LAN, and even on
+// localhost any web page the user visits could POST to a receive server.
+// --no-token turns this off.
+//
 // serve blocks until Ctrl-C (or, with --once, until the first file is
 // served/received), so an assistant runs it in the background and reads the
 // printed URL.
@@ -46,7 +55,8 @@ const serveUsage = `Usage:
 
 Serve a file or directory over HTTP so a generated report can be opened in a
 browser — yours, or a colleague's on the same network. By default it binds all
-interfaces and prints both a localhost and a LAN URL.
+interfaces and prints both a localhost and a LAN URL. URLs start with a random
+access token; requests without it are refused.
 
 Options:
   -p, --port <n>      Port (default 8000; falls back to a random free port if taken)
@@ -57,6 +67,7 @@ Options:
                         each request lands in its own file named from the URL.
       --max-bytes <n> Maximum upload bytes (default 1073741824; 0 = unlimited)
       --once          Exit after the first successful file transfer
+      --no-token      No access token: anyone who can reach the port gets in
   -q, --quiet         Don't log each request
   -h, --help          Show this help
 
@@ -81,6 +92,7 @@ type serveOptions struct {
 	quiet    bool
 	maxBytes int64
 	receive  string // destination for receive mode; "" means serve mode
+	noToken  bool
 }
 
 func runServe(args []string, stdout io.Writer) error {
@@ -154,6 +166,8 @@ func parseServeArgs(args []string) (opts serveOptions, showHelp bool, err error)
 			opts.local = true
 		case "--once":
 			opts.once = true
+		case "--no-token":
+			opts.noToken = true
 		case "-q", "--quiet":
 			opts.quiet = true
 		case "-h", "--help":
@@ -201,6 +215,10 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 		return err
 	}
 
+	token, err := serveToken(opts)
+	if err != nil {
+		return err
+	}
 	host := serveHost(opts)
 	ln, port, err := serveListen(host, opts.port)
 	if err != nil {
@@ -211,7 +229,7 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 	if indexFile != "" {
 		served, _ = filepath.Abs(target)
 	}
-	printServeURLs(stdout, host, port, indexFile, served)
+	printServeURLs(stdout, host, port, token, indexFile, served)
 
 	// Single-file mode serves that one file at every path, keeping siblings
 	// private. Directory mode uses the standard tree server.
@@ -235,7 +253,7 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 	srv := newTransferServer()
 	stop, stopped := serverStop(srv)
 
-	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv.Handler = requireToken(token, opts.quiet, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w = stallWriter{w, http.NewResponseController(w)}
 		if !opts.quiet {
 			fmt.Fprintf(os.Stderr, "[zvk serve] %s %s %s\n", r.RemoteAddr, r.Method, r.URL.Path)
@@ -249,7 +267,7 @@ func doServe(opts serveOptions, stdout io.Writer) error {
 		if r.Method == http.MethodGet && result.complete() {
 			stop()
 		}
-	})
+	}))
 
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("serve: %w", err)
@@ -296,17 +314,21 @@ func doReceive(opts serveOptions, stdout io.Writer) error {
 		return fmt.Errorf("serve: %w", err)
 	}
 
+	token, err := serveToken(opts)
+	if err != nil {
+		return err
+	}
 	host := serveHost(opts)
 	ln, port, err := serveListen(host, opts.port)
 	if err != nil {
 		return fmt.Errorf("serve: listen: %w", err)
 	}
-	printReceiveURLs(stdout, host, port, absDest, dirMode)
+	printReceiveURLs(stdout, host, port, token, absDest, dirMode)
 
 	srv := newTransferServer()
 	stop, stopped := serverStop(srv)
 
-	srv.Handler = newReceiveHandler(opts, absDest, dirMode, stop)
+	srv.Handler = requireToken(token, opts.quiet, newReceiveHandler(opts, absDest, dirMode, stop))
 
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("serve: %w", err)
@@ -437,34 +459,32 @@ func serveListen(host string, port int) (net.Listener, int, error) {
 	return ln, ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-func printServeURLs(w io.Writer, host string, port int, indexFile, served string) {
-	suffix := ""
-	if indexFile != "" {
-		suffix = "/" + indexFile
-	}
+func printServeURLs(w io.Writer, host string, port int, token, indexFile, served string) {
+	suffix := tokenPrefix(token) + "/" + url.PathEscape(indexFile)
 	fmt.Fprintf(w, "[zvk serve] serving %s\n", served)
 	fmt.Fprintf(w, "[zvk serve] local:  http://127.0.0.1:%d%s\n", port, suffix)
 	if host != "127.0.0.1" {
 		if ip, err := primaryIPv4(); err == nil && ip != "" {
 			fmt.Fprintf(w, "[zvk serve] LAN:    http://%s:%d%s\n", ip, port, suffix)
 		}
-		fmt.Fprintf(w, "[zvk serve] exposed on the LAN (bind %s); press Ctrl-C to stop\n", host)
+		fmt.Fprintf(w, "[zvk serve] exposed on the LAN (bind %s) to anyone with the URL; press Ctrl-C to stop\n", host)
 	} else {
 		fmt.Fprintf(w, "[zvk serve] localhost only; press Ctrl-C to stop\n")
 	}
 }
 
 // printReceiveURLs announces a receive-mode server and a ready-to-paste curl.
-func printReceiveURLs(w io.Writer, host string, port int, dest string, dirMode bool) {
+func printReceiveURLs(w io.Writer, host string, port int, token, dest string, dirMode bool) {
 	kind := "file"
 	if dirMode {
 		kind = "dir"
 	}
+	prefix := tokenPrefix(token)
 	fmt.Fprintf(w, "[zvk serve] receive mode -> %s (%s)\n", dest, kind)
-	fmt.Fprintf(w, "[zvk serve] local:  http://127.0.0.1:%d/\n", port)
+	fmt.Fprintf(w, "[zvk serve] local:  http://127.0.0.1:%d%s/\n", port, prefix)
 	if host != "127.0.0.1" {
 		if ip, err := primaryIPv4(); err == nil && ip != "" {
-			fmt.Fprintf(w, "[zvk serve] LAN:    http://%s:%d/\n", ip, port)
+			fmt.Fprintf(w, "[zvk serve] LAN:    http://%s:%d%s/\n", ip, port, prefix)
 		}
 		fmt.Fprintf(w, "[zvk serve] accepting POST/PUT uploads on the LAN (bind %s); press Ctrl-C to stop\n", host)
 	} else {
@@ -474,7 +494,62 @@ func printReceiveURLs(w io.Writer, host string, port int, dest string, dirMode b
 	if host == "0.0.0.0" {
 		example = "127.0.0.1"
 	}
-	fmt.Fprintf(w, "[zvk serve] e.g. curl -X POST --data-binary @file http://%s:%d/name\n", example, port)
+	fmt.Fprintf(w, "[zvk serve] e.g. curl -X POST --data-binary @file http://%s:%d%s/name\n", example, port, prefix)
+}
+
+// serveToken returns a fresh access token, or "" with --no-token.
+func serveToken(opts serveOptions) (string, error) {
+	if opts.noToken {
+		return "", nil
+	}
+	b := make([]byte, 15) // 120 bits
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return strings.ToLower(base32.StdEncoding.EncodeToString(b)), nil
+}
+
+func tokenPrefix(token string) string {
+	if token == "" {
+		return ""
+	}
+	return "/" + token
+}
+
+// requireToken admits only requests whose first path segment is the token and
+// hands them on with that segment removed, so the rest of the server never
+// sees it. Anything else gets a plain 404, which reveals nothing. Responses
+// carry no-referrer, so a served page linking elsewhere doesn't leak the URL.
+func requireToken(token string, quiet bool, h http.Handler) http.Handler {
+	if token == "" {
+		return h
+	}
+	prefix := "/" + token
+	inner := http.StripPrefix(prefix, h)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		first, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		if subtle.ConstantTimeCompare([]byte(first), []byte(token)) != 1 {
+			if !quiet {
+				fmt.Fprintf(os.Stderr, "[zvk serve] %s %s refused (no access token)\n", r.RemoteAddr, r.Method)
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == prefix {
+			// Relative links in a directory listing need the trailing slash.
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				http.Redirect(w, r, prefix+"/", http.StatusMovedPermanently)
+				return
+			}
+			r2 := *r
+			u := *r.URL
+			u.Path, u.RawPath = prefix+"/", ""
+			r2.URL = &u
+			r = &r2
+		}
+		inner.ServeHTTP(w, r)
+	})
 }
 
 // serverStop waits for active handlers to flush responses before the CLI exits.

@@ -39,7 +39,7 @@ irm https://raw.githubusercontent.com/zoptia/zvk/main/install.ps1 | iex
 ```
 
 The installer puts the `zvk` binary into `~/.zvk/bin/`, adds that directory to
-PATH, promotes the freshly downloaded Go to the `stable` channel, and runs `zvk
+your user PATH (and to the current PowerShell session), promotes the freshly downloaded Go to the `stable` channel, and runs `zvk
 zig install` to pull the latest stable Zig.
 
 On Windows, commands in `bin\` (`go.exe`, `zig.exe`, `npm.exe`, …) are a small
@@ -356,6 +356,11 @@ dotfiles such as `.bash_profile`. In receive mode,
 `--once` admits one upload at a time, permits retry after failure, and exits after
 the first successful save and response shutdown. Other methods return HTTP 405.
 
+Every `zvk serve` URL, in both directions, starts with a random 120-bit access
+token (`http://<host>:8000/<token>/report.html`); requests without it get a 404.
+The server listens on the LAN by default, and even on localhost any web page
+you visit could otherwise POST to a receive server. `--no-token` turns this off.
+
 When serving a directory, dotfiles and dot-directories (`.git`, `.env`, `.ssh`)
 are neither served nor listed, and symlinks pointing outside the directory are
 not followed. `--once` applies to a single file only (it exits after the first
@@ -377,7 +382,7 @@ toolchains or changing shell configuration.
 | Variable                | Effect                                                  |
 |-------------------------|---------------------------------------------------------|
 | `ZVK_ROOT`           | Install root (defaults to `~/.zvk`)                  |
-| `ZVK_NO_MODIFY_PATH` | Skip writing to shell rc                                |
+| `ZVK_NO_MODIFY_PATH` | Skip adding bin to PATH (shell rc, or the Windows user PATH) |
 | `ZVK_NO_MINISIGN`    | Skip minisign verification of Zig tarballs (not advised) |
 | `ZVK_NO_DOCS`        | Skip generating the Zig assistant reference docs        |
 | `ZVK_NO_CLAUDE_MD`   | Generate the docs but don't write into `~/.claude` (no `CLAUDE.md` import, no skills, no `settings.json` defaults) |

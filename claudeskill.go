@@ -151,15 +151,18 @@ func serveSkill() claudeSkill {
 			"zvk serve ./site/            # serves a directory\n" +
 			"zvk serve --local report.html   # bind 127.0.0.1 only (default: LAN too)\n" +
 			"```\n\n" +
-			"Output: `[zvk serve] local: http://127.0.0.1:8000/report.html` and a `LAN:` line.\n\n" +
+			"Output: `[zvk serve] local: http://127.0.0.1:8000/<token>/report.html` and a `LAN:`\n" +
+			"line. Give the URL exactly as printed: the random `<token>` segment is the access\n" +
+			"check, and requests without it get a 404.\n\n" +
 			"## Receiving uploads\n\n" +
 			"```sh\n" +
 			"zvk serve --receive out.bin --once   # one POST/PUT body into out.bin, then exit\n" +
 			"zvk serve --receive ./inbox/         # each upload → ./inbox/<name from URL>\n" +
-			"# sender: curl -X POST --data-binary @file http://<host>:8000/name\n" +
+			"# sender: curl -X POST --data-binary @file http://<host>:8000/<token>/name\n" +
 			"```\n\n" +
 			"Options: `-p <port>` (default 8000, falls back if taken), `--once` (exit after\n" +
 			"the first successful transfer), `--max-bytes <n>` (upload cap, default 1 GiB,\n" +
-			"0 = none), `-q` (no request log).\n",
+			"0 = none), `-q` (no request log), `--no-token` (no access token; only if the\n" +
+			"user asks).\n",
 	}
 }

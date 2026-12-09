@@ -181,6 +181,12 @@ Write-Phase "zvk built"
 # "latest" — which could have moved on and pulled a different Go.
 $zvk = Join-Path $bin 'zvk.exe'
 Invoke-Native $zvk @('self-install')
+# self-install put $bin on the user PATH (registry) for new terminals; put it on
+# this session's PATH too, so zvk, go and zig work right away (`irm | iex` runs
+# in the caller's session).
+if (-not $env:ZVK_NO_MODIFY_PATH -and -not (($env:Path -split ';') -contains $bin)) {
+    $env:Path = "$bin;$env:Path"
+}
 Invoke-Native $zvk @('go', 'use', $gover)
 Invoke-Native $zvk @('zig', 'install')
 Write-Phase "done"

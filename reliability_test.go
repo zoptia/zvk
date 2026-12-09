@@ -593,6 +593,79 @@ func TestServeLimitArguments(t *testing.T) {
 	}
 }
 
+// A served tree is reachable only under the random token, which the rest of
+// the server never sees; receive mode is guarded the same way.
+func TestServeRequiresAccessToken(t *testing.T) {
+	dir := t.TempDir()
+	putFile(t, filepath.Join(dir, "report.html"), "secret report")
+	putFile(t, filepath.Join(dir, "sub", "page.html"), "sub page")
+	opts := serveOptions{quiet: true}
+	token, err := serveToken(opts)
+	if err != nil || len(token) != 24 {
+		t.Fatalf("token %q %v", token, err)
+	}
+	if other, _ := serveToken(opts); other == token {
+		t.Fatal("tokens repeat")
+	}
+	if none, _ := serveToken(serveOptions{noToken: true}); none != "" {
+		t.Fatal("--no-token still made a token")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	h := requireToken(token, true, http.FileServerFS(hiddenDotfilesFS{root.FS()}))
+	get := func(method, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		return rec
+	}
+	for _, path := range []string{"/", "/report.html", "/sub/page.html", "/" + token + "x/report.html", "/" + token[:23] + "/report.html", "/x/" + token + "/report.html"} {
+		if rec := get("GET", path); rec.Code != 404 || strings.Contains(rec.Body.String(), "secret") {
+			t.Errorf("GET %s: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := get("GET", "/"+token+"/report.html"); rec.Code != 200 || rec.Body.String() != "secret report" {
+		t.Fatalf("with token: %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := get("GET", "/"+token+"/sub/page.html"); rec.Code != 200 || rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("sub page: %d %v", rec.Code, rec.Header())
+	}
+	if rec := get("GET", "/"+token); rec.Code != 301 || rec.Header().Get("Location") != "/"+token+"/" {
+		t.Fatalf("bare token: %d %v", rec.Code, rec.Header())
+	}
+	if rec := get("GET", "/"+token+"/"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "report.html") {
+		t.Fatalf("listing: %d %q", rec.Code, rec.Body.String())
+	}
+
+	inbox := t.TempDir()
+	rh := requireToken(token, true, newReceiveHandler(serveOptions{quiet: true, maxBytes: 1024}, inbox, true, func() {}))
+	post := func(path string) int {
+		rec := httptest.NewRecorder()
+		rh.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader("data")))
+		return rec.Code
+	}
+	if code := post("/evil.sh"); code != 404 {
+		t.Fatalf("upload without token: %d", code)
+	}
+	if code := post("/" + token + "/ok.txt"); code != 200 || !fileExists(filepath.Join(inbox, "ok.txt")) {
+		t.Fatalf("upload with token: %d", code)
+	}
+	if code := post("/" + token); code != 200 {
+		t.Fatalf("upload to bare token: %d", code)
+	}
+	entries, _ := os.ReadDir(inbox)
+	if len(entries) != 2 {
+		t.Fatalf("inbox: %v", entries)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), token) {
+			t.Fatalf("token leaked into a file name: %s", e.Name())
+		}
+	}
+}
+
 type failedResponse struct{ http.ResponseWriter }
 
 func (w failedResponse) Write([]byte) (int, error) { return 0, errors.New("client disconnected") }
@@ -892,6 +965,89 @@ func TestPathConfiguredIsExact(t *testing.T) {
 		if got := pathConfigured([]byte(rc), bin); got != want {
 			t.Errorf("%q: got %v", rc, got)
 		}
+	}
+}
+
+// The PATH line zvk writes must give back the bin dir exactly, whatever
+// characters the path holds, when a real shell sources it.
+func TestPathLineQuoting(t *testing.T) {
+	dirs := []string{
+		"/home/u/.zvk/bin",
+		`/home/o'brien/.zvk/bin`,
+		`/tmp/a "b" $HOME ` + "`id`" + ` \x/bin`,
+		"/tmp/semi;colon/&amp/bin",
+	}
+	for _, sh := range []string{"sh", "bash", "zsh"} {
+		exe, err := exec.LookPath(sh)
+		if err != nil {
+			continue
+		}
+		for _, dir := range dirs {
+			script := "PATH=/usr/bin:/bin\nexport PATH=" + shQuote(dir) + `":$PATH"` + "\nprintf %s \"${PATH%%:/usr/bin:/bin}\""
+			out, err := exec.Command(exe, "-c", script).Output()
+			if err != nil || string(out) != dir {
+				t.Errorf("%s: %q gave %q (%v)", sh, dir, out, err)
+			}
+		}
+	}
+	if fish, err := exec.LookPath("fish"); err == nil {
+		for _, dir := range dirs {
+			out, err := exec.Command(fish, "-c", "set -gx PATH "+fishQuote(dir)+" $PATH; printf %s $PATH[1]").Output()
+			if err != nil || string(out) != dir {
+				t.Errorf("fish: %q gave %q (%v)", dir, out, err)
+			}
+		}
+	}
+	if got := shQuote("/home/u/.zvk/bin"); got != `"/home/u/.zvk/bin"` {
+		t.Errorf("ordinary path quoted as %s", got)
+	}
+	if got := fishQuote(`/a'b\c`); got != `'/a\'b\\c'` {
+		t.Errorf("fishQuote = %s", got)
+	}
+}
+
+// Re-running setup must find the line it wrote, even when the path needed
+// quoting (pathConfigured alone looks for the raw path).
+func TestSetupPathIdempotentWithQuotedPath(t *testing.T) {
+	if isWindows() {
+		t.Skip("rc files are POSIX only")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("ZVK_NO_MODIFY_PATH", "")
+	bin := filepath.Join(home, `it's "here"`, "bin")
+	for i := 0; i < 2; i++ {
+		if err := setupPath(bin, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rc := ".bashrc"
+	if runtime.GOOS == "darwin" {
+		rc = ".bash_profile"
+	}
+	data, _ := os.ReadFile(filepath.Join(home, rc))
+	if n := strings.Count(string(data), "# Added by zvk"); n != 1 {
+		t.Fatalf("added %d times:\n%s", n, data)
+	}
+}
+
+func TestPathListContains(t *testing.T) {
+	expand := func(s string) string { return strings.ReplaceAll(s, "%USERPROFILE%", `C:\Users\u`) }
+	list := `C:\Windows;"C:\Program Files\x";%USERPROFILE%\.zvk\bin\;`
+	for dir, want := range map[string]bool{
+		`C:\Users\u\.zvk\bin`:     true,
+		`c:\users\U\.ZVK\BIN`:     true,
+		`C:\Program Files\x`:      true,
+		`C:\Users\u\.zvk\bin-old`: false,
+		`C:\Users\u\.zvk`:         false,
+	} {
+		if got := pathListContains(list, dir, expand); got != want {
+			t.Errorf("%q: got %v", dir, got)
+		}
+	}
+	if pathListContains("", `C:\x`, nil) {
+		t.Error("empty PATH contains a dir")
 	}
 }
 

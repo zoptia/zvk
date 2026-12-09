@@ -178,6 +178,11 @@ re-points every active channel, migrating old installs (see `channel.go`'s
 - `cmd_serve.go` — the `serve` command: a stdlib `net/http` static file server
   to share a generated report over HTTP. Binds `0.0.0.0` by default (prints a
   localhost + a LAN URL via `primaryIPv4`); `--local` restricts to loopback.
+  Both modes sit behind `requireToken`: every URL starts with a random 120-bit
+  token segment (`serveToken`), stripped before the inner handler; anything
+  else is a 404, responses carry `Referrer-Policy: no-referrer`. It applies on
+  localhost too (a visited web page could POST to a receive server);
+  `--no-token` is the explicit opt-out.
   Single-file mode (`path` is a file) serves ONLY that file at every path, so
   siblings stay private; directory mode uses `FileServerFS` (see below). `--once`
   exits after the first complete download of the single file. The reverse direction is `-r, --receive <dest>`
@@ -263,7 +268,13 @@ re-points every active channel, migrating old installs (see `channel.go`'s
   file (older release, other target).
 - `pathenv.go` — idempotent shell-rc edit for bash/zsh/fish. `pathConfigured`
   looks for `binDir` as a whole path (not a prefix of `bin-old`) before
-  appending; the write goes through `writeUserFile`.
+  appending; the write goes through `writeUserFile`. The path is written with
+  `shQuote`/`fishQuote` (single quotes for anything beyond plain path
+  characters), so `"`, `$`, backticks or `\` in it cannot break the rc file.
+  On Windows `setupWindowsPath` (`pathenv_windows.go`) prepends `binDir` to
+  `HKCU\Environment\Path` instead (keeping `REG_EXPAND_SZ`, matching entries
+  case-insensitively after expansion via `pathListContains`) and broadcasts
+  `WM_SETTINGCHANGE`; `install.ps1` also adds it to its own session.
 - `util.go` — `defaultRoot`, `currentTarget`, `writeFileAtomic` (tmp + rename),
   `replaceSymlink` (temporary symlink + rename), `sha256Hex`, platform predicates, the
   user-facing `zvkVersion` constant, and the `modulePath` install path.
@@ -329,7 +340,7 @@ download+extract pipeline).
 | Var | Effect |
 |---|---|
 | `ZVK_ROOT` | Override default `~/.zvk` install root |
-| `ZVK_NO_MODIFY_PATH` | Skip writing PATH to shell rc |
+| `ZVK_NO_MODIFY_PATH` | Skip adding bin to PATH (shell rc; the user PATH in the registry on Windows) |
 | `ZVK_NO_MINISIGN` | Skip minisign verification of Zig tarballs (dev only) |
 | `ZVK_NO_DOCS` | Skip generating the zig Claude Code reference docs (see `zigdoc.go`) |
 | `ZVK_NO_CLAUDE_MD` | Generate the zig reference docs but don't write into `~/.claude` (no `CLAUDE.md` import, no skills, no `settings.json` defaults) |
